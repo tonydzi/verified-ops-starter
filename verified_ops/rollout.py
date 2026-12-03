@@ -66,8 +66,9 @@ _BAD = (MISSING, UNREACHABLE, WEAK)
 def _check_sql(spec, out, timeout):
     """Judge a "sql" block: first column of the first row, as text, must equal expect.
 
-    Read-only; rows after the first are never read. A query still running after
-    `timeout` seconds is aborted and reported UNREACHABLE. Never raises.
+    Read-only; only the first row is ever computed (the query is wrapped in
+    LIMIT 1). A lock wait or query running past `timeout` seconds is aborted and
+    reported UNREACHABLE. Never raises.
     """
     if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
         out["state"] = WEAK
@@ -88,15 +89,20 @@ def _check_sql(spec, out, timeout):
         from pathlib import Path
 
         uri = Path(str(spec["db"])).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        deadline = time.monotonic() + timeout
+        # timeout= bounds the wait for a lock; the progress handler bounds the query itself
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
         try:
             conn.execute("PRAGMA query_only = ON")
-            deadline = time.monotonic() + timeout
             # a non-zero return aborts the running statement ("interrupted")
             conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
-            row = conn.execute(str(spec["query"])).fetchone()
+            # LIMIT 1 at the SQL level: a later row must never be computed, so it cannot fail
+            query = str(spec["query"]).strip().rstrip(";")
+            row = conn.execute("SELECT * FROM (%s\n) LIMIT 1" % query).fetchone()
         finally:
             conn.close()
+        if time.monotonic() > deadline:
+            raise TimeoutError("answered after %gs, past timeout_s" % timeout)
     except Exception as exc:
         out["state"] = UNREACHABLE
         out["detail"] = "sql did not answer: %s" % exc

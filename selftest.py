@@ -341,6 +341,34 @@ def test_rollout_sql():
            rc == 1 and "UNREACHABLE" in out and time.time() - t0 < 20,
            "rc=%d %.1fs" % (rc, time.time() - t0))
 
+        # MUTANT 24: only the first row is read. A later row that cannot even be computed
+        # (abs of the smallest integer overflows) must not turn good evidence into UNREACHABLE.
+        db2 = os.path.join(tmp, "readings.sqlite")
+        con = sqlite3.connect(db2)
+        con.execute("CREATE TABLE readings (v INTEGER)")
+        con.executemany("INSERT INTO readings VALUES (?)", [(900,), (-9223372036854775808,)])
+        con.commit()
+        con.close()
+        rc, out = run({"db": db2, "query": "SELECT abs(v) FROM readings ORDER BY rowid",
+                       "expect": "900"})
+        ck("rollout sql: only the first row is computed -> APPLIED", rc == 0 and "APPLIED" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 25: another process holds a lock. The wait must follow timeout_s, not
+        # SQLite's own 5 s default.
+        locker = sqlite3.connect(db2, isolation_level=None)
+        locker.execute("BEGIN EXCLUSIVE")
+        base["rollout"]["targets"] = [{"name": "db", "timeout_s": 0.3,
+                                       "sql": {"db": db2, "query": "SELECT count(*) FROM readings",
+                                               "expect": "2"}}]
+        t0 = time.time()
+        rc, out = cli(["rollout", "--config", cfg(tmp, base)])
+        waited = time.time() - t0
+        locker.execute("ROLLBACK")
+        locker.close()
+        ck("rollout sql: locked database waits timeout_s, not 5 s -> UNREACHABLE",
+           rc == 1 and "UNREACHABLE" in out and waited < 3, "rc=%d %.1fs" % (rc, waited))
+
         con = sqlite3.connect(db)
         n = con.execute("SELECT count(*) FROM settings").fetchone()[0]
         con.close()
