@@ -369,6 +369,28 @@ def test_rollout_sql():
         ck("rollout sql: locked database waits timeout_s, not 5 s -> UNREACHABLE",
            rc == 1 and "UNREACHABLE" in out and waited < 3, "rc=%d %.1fs" % (rc, waited))
 
+        # MUTANT 26: one native SQL function that runs for ages never reaches the progress
+        # handler, so timeout_s has to be enforced from outside the query.
+        slow = ("SELECT length(replace(printf('%.*c',10000000,'a'),"
+                "printf('%.*c',50000,'a')||'b','x'))")
+        base["rollout"]["targets"] = [{"name": "db", "timeout_s": 0.3,
+                                       "sql": {"db": db, "query": slow, "expect": "10000000"}}]
+        t0 = time.time()
+        rc, out = cli(["rollout", "--config", cfg(tmp, base)])
+        waited = time.time() - t0
+        ck("rollout sql: one slow native function hits timeout_s -> UNREACHABLE",
+           rc == 1 and "UNREACHABLE" in out and waited < 5, "rc=%d %.1fs" % (rc, waited))
+
+        # MUTANT 27: a ';' followed by a comment is still just a terminator.
+        for tail in ("; -- read back TTL", ";\n/* done */", " ; "):
+            rc, out = run({"db": db, "query": q + tail, "expect": "900"})
+            ck("rollout sql: terminator before %r -> APPLIED" % tail.strip(),
+               rc == 0 and "APPLIED" in out, "rc=%d" % rc)
+        rc, out = run({"db": db, "query": "SELECT 'a;b' || value FROM settings; -- x",
+                       "expect": "a;b900"})
+        ck("rollout sql: ';' inside a string is kept -> APPLIED", rc == 0 and "APPLIED" in out,
+           "rc=%d" % rc)
+
         con = sqlite3.connect(db)
         n = con.execute("SELECT count(*) FROM settings").fetchone()[0]
         con.close()

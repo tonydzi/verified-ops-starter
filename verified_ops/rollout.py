@@ -43,9 +43,12 @@ different value is MISSING; a database that cannot be opened, a query that
 fails or one still running after the target's timeout_s is UNREACHABLE; a
 "sql" block without "expect", or whose query does not start with SELECT or
 WITH, is WEAK (mode=ro alone would still let VACUUM INTO write a copy).
+The query runs in a child process that is killed after timeout_s (plus a
+start-up allowance), so even a single long SQL function cannot hang the rollout.
 sqlite3 is imported only when such a target exists.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -63,12 +66,78 @@ NOT_FOR_ME = "NOT_FOR_ME"
 _BAD = (MISSING, UNREACHABLE, WEAK)
 
 
+_SQL_GRACE = 1.0  # seconds a "sql" reader process gets to start, on top of timeout_s
+
+# Runs in the child process: reads job JSON on stdin, prints {"row": [first column as text]},
+# {"row": null} or {"error": "..."}.
+_SQL_CHILD = r"""
+import json, sqlite3, sys, time
+from pathlib import Path
+job = json.load(sys.stdin)
+try:
+    deadline = time.monotonic() + job["timeout"]
+    uri = Path(job["db"]).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=job["timeout"])
+    conn.execute("PRAGMA query_only = ON")
+    conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+    # LIMIT 1 at the SQL level: a later row must never be computed, so it cannot fail
+    row = conn.execute("SELECT * FROM (%s\n) LIMIT 1" % job["query"]).fetchone()
+    conn.close()
+    if time.monotonic() > deadline:
+        raise TimeoutError("answered after %gs, past timeout_s" % job["timeout"])
+    print(json.dumps({"row": None if row is None else [None if row[0] is None else str(row[0])]}))
+except Exception as exc:
+    print(json.dumps({"error": str(exc)}))
+"""
+
+
+def _skip_blank(q, i):
+    """Index of the first character at or after i that is not whitespace or a comment."""
+    while i < len(q):
+        if q[i].isspace():
+            i += 1
+        elif q.startswith("--", i):
+            j = q.find("\n", i)
+            i = len(q) if j < 0 else j + 1
+        elif q.startswith("/*", i):
+            j = q.find("*/", i + 2)
+            i = len(q) if j < 0 else j + 2
+        else:
+            break
+    return i
+
+
+def _sql_body(query):
+    """The query without a trailing ';' (and any comment after it), so it can be wrapped.
+
+    Quotes and comments are skipped, so a ';' inside a string is left alone. A ';' followed
+    by a second statement is also left alone; SQLite then refuses it.
+    """
+    q = query.strip()
+    i = 0
+    while i < len(q):
+        c = q[i]
+        if c in "'\"`[":
+            end = "]" if c == "[" else c
+            j = q.find(end, i + 1)
+            while c != "[" and j >= 0 and q.startswith(c, j + 1):  # doubled quote escapes
+                j = q.find(c, j + 2)
+            i = len(q) if j < 0 else j + 1
+        elif q.startswith("--", i) or q.startswith("/*", i):
+            i = _skip_blank(q, i)
+        elif c == ";":
+            return q[:i] if _skip_blank(q, i + 1) >= len(q) else q
+        else:
+            i += 1
+    return q
+
+
 def _check_sql(spec, out, timeout):
     """Judge a "sql" block: first column of the first row, as text, must equal expect.
 
     Read-only; only the first row is ever computed (the query is wrapped in
     LIMIT 1). A lock wait or query running past `timeout` seconds is aborted and
-    reported UNREACHABLE. Never raises.
+    reported UNREACHABLE (the reader process is killed). Never raises.
     """
     if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
         out["state"] = WEAK
@@ -84,25 +153,23 @@ def _check_sql(spec, out, timeout):
         out["detail"] = "'sql' query must start with SELECT or WITH (read-only)"
         return out
     try:
-        import sqlite3  # lazy: only targets that use sql pay for it
-        import time
-        from pathlib import Path
-
-        uri = Path(str(spec["db"])).resolve().as_uri() + "?mode=ro"
-        deadline = time.monotonic() + timeout
-        # timeout= bounds the wait for a lock; the progress handler bounds the query itself
-        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        # The query runs in a child process: SQLite's progress handler cannot interrupt a
+        # single long native function (replace(), printf() ...), but the parent can kill the
+        # child. `_SQL_GRACE` is extra time for the child to start before the kill.
+        job = json.dumps({"db": str(spec["db"]), "query": _sql_body(str(spec["query"])),
+                          "timeout": timeout})
         try:
-            conn.execute("PRAGMA query_only = ON")
-            # a non-zero return aborts the running statement ("interrupted")
-            conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
-            # LIMIT 1 at the SQL level: a later row must never be computed, so it cannot fail
-            query = str(spec["query"]).strip().rstrip(";")
-            row = conn.execute("SELECT * FROM (%s\n) LIMIT 1" % query).fetchone()
-        finally:
-            conn.close()
-        if time.monotonic() > deadline:
-            raise TimeoutError("answered after %gs, past timeout_s" % timeout)
+            proc = subprocess.run([sys.executable, "-c", _SQL_CHILD], input=job, text=True,
+                                  capture_output=True, timeout=timeout + _SQL_GRACE)
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("no answer within timeout_s (%gs)" % timeout)
+        try:
+            reply = json.loads(proc.stdout)
+        except ValueError:
+            raise RuntimeError("sql reader failed: %s" % (proc.stderr.strip()[-200:] or "no output"))
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        row = reply["row"]
     except Exception as exc:
         out["state"] = UNREACHABLE
         out["detail"] = "sql did not answer: %s" % exc
