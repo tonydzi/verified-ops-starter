@@ -297,14 +297,50 @@ def test_rollout_sql():
         rc, out = run({"db": db, "query": q})
         ck("rollout sql: no expect -> WEAK, FOUND(1)", rc == 1 and "WEAK" in out, "rc=%d" % rc)
 
-        # MUTANT 20: a destructive query must not change the file (read-only open).
-        with open(db, "rb") as fh:
-            before = fh.read()
-        rc, out = run({"db": db, "query": "DELETE FROM settings", "expect": "900"})
-        with open(db, "rb") as fh:
-            after = fh.read()
-        ck("rollout sql: DELETE cannot change the file, UNREACHABLE",
-           before == after and rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
+        # MUTANT 20: a destructive statement is refused before it runs (WEAK) and the file
+        # is byte-identical afterwards.
+        def untouched(sql, state, name, **extra):
+            with open(db, "rb") as fh:
+                before = fh.read()
+            rc, out = run(sql, **extra)
+            with open(db, "rb") as fh:
+                after = fh.read()
+            ck(name, before == after and rc == 1 and state in out, "rc=%d" % rc)
+
+        untouched({"db": db, "query": "DELETE FROM settings", "expect": "900"}, "WEAK",
+                  "rollout sql: DELETE refused, file unchanged -> WEAK")
+
+        # MUTANT 21: a WITH ... DELETE passes the keyword gate; the read-only open and
+        # query_only must still stop it.
+        untouched({"db": db, "query": "WITH t AS (SELECT 1) DELETE FROM settings",
+                   "expect": "900"}, "UNREACHABLE",
+                  "rollout sql: WITH...DELETE cannot change the file -> UNREACHABLE")
+
+        # MUTANT 22: mode=ro does not stop VACUUM INTO from writing a copy of the database.
+        copy = os.path.join(tmp, "copy.sqlite")
+        rc, out = run({"db": db, "query": "VACUUM INTO '%s'" % copy.replace("'", "''"),
+                       "expect": "900"})
+        ck("rollout sql: VACUUM INTO refused, no copy written -> WEAK",
+           rc == 1 and "WEAK" in out and not os.path.exists(copy), "rc=%d" % rc)
+
+        # MUTANT 23: a query that never ends must hit the target's timeout_s, not hang the
+        # whole rollout.
+        runaway = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) "
+                   "SELECT count(*) FROM c")
+        base["rollout"]["targets"] = [{"name": "db", "timeout_s": 0.3,
+                                       "sql": {"db": db, "query": runaway, "expect": "1"}}]
+        t0 = time.time()
+        try:
+            p = subprocess.run([PY, "-m", "verified_ops", "rollout", "--config", cfg(tmp, base)],
+                               cwd=HERE, env=dict(os.environ, PYTHONPATH=HERE), timeout=30,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            rc, out = p.returncode, p.stdout.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            rc, out = -1, "hung"
+        ck("rollout sql: runaway query hits timeout_s -> UNREACHABLE, FOUND(1)",
+           rc == 1 and "UNREACHABLE" in out and time.time() - t0 < 20,
+           "rc=%d %.1fs" % (rc, time.time() - t0))
+
         con = sqlite3.connect(db)
         n = con.execute("SELECT count(*) FROM settings").fetchone()[0]
         con.close()

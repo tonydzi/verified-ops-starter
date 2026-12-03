@@ -39,9 +39,11 @@ A target with a "sql" block and no "verify" is proven by reading one database
 value instead of running a command. The file is opened read-only (SQLite
 "mode=ro"), the query runs, and ONLY THE FIRST COLUMN OF THE FIRST ROW is
 compared, as text and exactly, with the block's "expect". No row, a NULL or a
-different value is MISSING; a database that cannot be opened or a query that
-fails is UNREACHABLE; a "sql" block without "expect" is WEAK. sqlite3 is
-imported only when such a target exists.
+different value is MISSING; a database that cannot be opened, a query that
+fails or one still running after the target's timeout_s is UNREACHABLE; a
+"sql" block without "expect", or whose query does not start with SELECT or
+WITH, is WEAK (mode=ro alone would still let VACUUM INTO write a copy).
+sqlite3 is imported only when such a target exists.
 """
 
 import os
@@ -61,10 +63,11 @@ NOT_FOR_ME = "NOT_FOR_ME"
 _BAD = (MISSING, UNREACHABLE, WEAK)
 
 
-def _check_sql(spec, out):
+def _check_sql(spec, out, timeout):
     """Judge a "sql" block: first column of the first row, as text, must equal expect.
 
-    Read-only; rows after the first are never read. Never raises.
+    Read-only; rows after the first are never read. A query still running after
+    `timeout` seconds is aborted and reported UNREACHABLE. Never raises.
     """
     if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
         out["state"] = WEAK
@@ -75,13 +78,22 @@ def _check_sql(spec, out):
         out["state"] = WEAK
         out["detail"] = "no 'expect' declared in 'sql' -- a query that runs proves nothing"
         return out
+    if not re.match(r"\s*(select|with)\b", str(spec["query"]), re.IGNORECASE):
+        out["state"] = WEAK
+        out["detail"] = "'sql' query must start with SELECT or WITH (read-only)"
+        return out
     try:
         import sqlite3  # lazy: only targets that use sql pay for it
+        import time
         from pathlib import Path
 
         uri = Path(str(spec["db"])).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
         try:
+            conn.execute("PRAGMA query_only = ON")
+            deadline = time.monotonic() + timeout
+            # a non-zero return aborts the running statement ("interrupted")
+            conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
             row = conn.execute(str(spec["query"])).fetchone()
         finally:
             conn.close()
@@ -113,7 +125,7 @@ def check_target(target, timeout=30):
         return out
 
     if target.get("sql") is not None and not target.get("verify"):
-        return _check_sql(target["sql"], out)
+        return _check_sql(target["sql"], out, float(target.get("timeout_s", timeout)))
 
     expect = target.get("expect") or target.get("expect_regex")
     if not expect:

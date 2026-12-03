@@ -10,7 +10,7 @@ Checks that a scheduled job really did its work, instead of trusting the job whe
 2. Clone it: `git clone https://github.com/tonydzi/verified-ops-starter` and open the folder.
 3. Run the self-test: `python3 selftest.py`
 
-**Done when:** the last line says `53 checks, 0 failed`. Then try the demo: `python3 examples/demo_job.py --once` followed by `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH`.
+**Done when:** the last line says `56 checks, 0 failed`. Then try the demo: `python3 examples/demo_job.py --once` followed by `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH`.
 
 > Want an AI agent to do it for you? Paste this to Claude Code / Codex / Cursor:
 > "Read the 'For AI agents' section of https://github.com/tonydzi/verified-ops-starter and set it up for me."
@@ -48,7 +48,7 @@ Exit codes: `0` clean, `1` problem found and alert delivered, `3` problem found 
 ```
 python3 selftest.py
 ```
-Expected: last line `53 checks, 0 failed`, exit code 0 (real run 2026-12-03: yes). Demo check: `python3 examples/demo_job.py --once` then `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH       nightly export 0.0h`, exit 0.
+Expected: last line `56 checks, 0 failed`, exit code 0 (real run 2026-12-03: yes). Demo check: `python3 examples/demo_job.py --once` then `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH       nightly export 0.0h`, exit 0.
 
 ### Uninstall / rollback
 Delete the cloned folder and remove any cron or scheduler entry you added. The demo writes only to `examples/out/`.
@@ -102,7 +102,7 @@ This kit answers *did the work land?* and is designed to sit next to them, not r
 ```bash
 git clone https://github.com/tonydzi/verified-ops-starter
 cd verified-ops-starter
-python3 selftest.py        # 53 checks, every one of them broken by a mutant first
+python3 selftest.py        # 56 checks, every one of them broken by a mutant first
 ```
 
 **1. A healthy run, then the freshness check:**
@@ -233,8 +233,9 @@ neighbours, use `"expect_regex": "\\bttl=900\\b"` instead — also `verified_ops
 A target with a `sql` block (and no `verify`) is proven by reading a SQLite value instead of
 running a command. The file is opened read-only (`mode=ro`), and only the **first column of the
 first row** is compared, as exact text, with `expect`. A different value, no row or a NULL is
-`MISSING`; a database that cannot be opened or a query that fails is `UNREACHABLE`; a `sql` block
-without `expect` is `WEAK`. `sqlite3` is imported only when such a target exists
+`MISSING`; a database that cannot be opened or a query that fails is `UNREACHABLE`, and so is a query still running after the target's `timeout_s`. A `sql` block
+without `expect`, or whose query does not start with `SELECT` or `WITH`, is `WEAK` (`mode=ro`
+alone would still let `VACUUM INTO` write a copy of the database). `sqlite3` is imported only when such a target exists
 (`verified_ops/rollout.py`).
 
 `wrap` takes `--timeout-s N`: a job that hangs is killed and announced (`verified_ops/wrap.py`),
@@ -295,7 +296,7 @@ Python 3.8+, standard library only. No server, no database, no account. Tested o
 *A check with no mutant that makes it fail measures nothing.* Every state in `selftest.py`
 is produced by planting the actual failure — a backdated file, an empty rewrite, a verify
 that only exits 0, a job that no-ops, a checker that crashes — and demanding the right state
-**and** the right exit code. `python3 selftest.py` prints `53 checks, 0 failed` and exits 0.
+**and** the right exit code. `python3 selftest.py` prints `56 checks, 0 failed` and exits 0.
 If you add a check, add its mutant.
 
 ## Roadmap
