@@ -25,11 +25,23 @@ Config (JSON, see examples/verified-ops.json):
          {"name": "hub",
           "verify": ["ssh", "hub", "grep -o 'ttl=[0-9]*' /etc/app.conf"],
           "expect": "ttl=900"},
+         {"name": "db",
+          "sql": {"db": "state/app.sqlite",
+                  "query": "SELECT value FROM settings WHERE key='ttl'",
+                  "expect": "900"}},   # read-only SQLite read-back, no verify command
          {"name": "laptop",
           "verify": ["cat", "/etc/app.conf"],
           "expect": "ttl=900",
           "not_for_me": "runs the cloud config, no local file"}   # explicit opt-out
        ]}}
+
+A target with a "sql" block and no "verify" is proven by reading one database
+value instead of running a command. The file is opened read-only (SQLite
+"mode=ro"), the query runs, and ONLY THE FIRST COLUMN OF THE FIRST ROW is
+compared, as text and exactly, with the block's "expect". No row, a NULL or a
+different value is MISSING; a database that cannot be opened or a query that
+fails is UNREACHABLE; a "sql" block without "expect" is WEAK. sqlite3 is
+imported only when such a target exists.
 """
 
 import os
@@ -49,8 +61,49 @@ NOT_FOR_ME = "NOT_FOR_ME"
 _BAD = (MISSING, UNREACHABLE, WEAK)
 
 
+def _check_sql(spec, out):
+    """Judge a "sql" block: first column of the first row, as text, must equal expect.
+
+    Read-only; rows after the first are never read. Never raises.
+    """
+    if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
+        out["state"] = WEAK
+        out["detail"] = "'sql' needs 'db' and 'query'"
+        return out
+    expect = spec.get("expect")
+    if expect is None or expect == "":
+        out["state"] = WEAK
+        out["detail"] = "no 'expect' declared in 'sql' -- a query that runs proves nothing"
+        return out
+    try:
+        import sqlite3  # lazy: only targets that use sql pay for it
+        from pathlib import Path
+
+        uri = Path(str(spec["db"])).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            row = conn.execute(str(spec["query"])).fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:
+        out["state"] = UNREACHABLE
+        out["detail"] = "sql did not answer: %s" % exc
+        return out
+    if row is None or row[0] is None:
+        out["state"] = MISSING
+        out["detail"] = "query returned no value"
+        return out
+    got = str(row[0])
+    if got != str(expect):
+        out["state"] = MISSING
+        out["detail"] = "read %r, expected %r" % (got, str(expect))
+        return out
+    out["detail"] = "read %r" % got
+    return out
+
+
 def check_target(target, timeout=30):
-    """Run one target's verify command and judge it. Never raises."""
+    """Run one target's verify command (or sql read-back) and judge it. Never raises."""
     name = target.get("name") or "<unnamed>"
     out = {"name": name, "state": APPLIED, "detail": ""}
 
@@ -58,6 +111,9 @@ def check_target(target, timeout=30):
         out["state"] = NOT_FOR_ME
         out["detail"] = str(target["not_for_me"])
         return out
+
+    if target.get("sql") is not None and not target.get("verify"):
+        return _check_sql(target["sql"], out)
 
     expect = target.get("expect") or target.get("expect_regex")
     if not expect:

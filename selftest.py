@@ -244,6 +244,73 @@ def test_rollout():
         ck("rollout: no targets -> CRASHED(4)", rc == 4, "rc=%d" % rc)
 
 
+# -------------------------------------------------------------- rollout sql ---
+def test_rollout_sql():
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "app.sqlite")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+        con.execute("INSERT INTO settings VALUES ('ttl', '900')")
+        con.commit()
+        con.close()
+        q = "SELECT value FROM settings WHERE key='ttl'"
+        base = {"rollout": {"fix": "ttl raised to 900", "targets": []}}
+
+        def run(sql, **extra):
+            t = {"name": "db", "sql": sql}
+            t.update(extra)
+            base["rollout"]["targets"] = [t]
+            return cli(["rollout", "--config", cfg(tmp, base)])
+
+        rc, out = run({"db": db, "query": q, "expect": "900"})
+        ck("rollout sql: value present -> APPLIED, CLEAN(0)", rc == 0 and "APPLIED" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 14: the row holds the wrong value. A comparison that always passes dies here.
+        rc, out = run({"db": db, "query": q, "expect": "60"})
+        ck("rollout sql: wrong value -> MISSING, FOUND(1)", rc == 1 and "MISSING" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 15: the neighbour. "90" must not match "900" (exact, not substring).
+        rc, out = run({"db": db, "query": q, "expect": "90"})
+        ck("rollout sql: expect is exact, not a substring -> MISSING", rc == 1 and "MISSING" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 16: the query finds no row at all.
+        rc, out = run({"db": db, "query": "SELECT value FROM settings WHERE key='nope'",
+                       "expect": "900"})
+        ck("rollout sql: no row -> MISSING, FOUND(1)", rc == 1 and "MISSING" in out, "rc=%d" % rc)
+
+        # MUTANT 17: the table is gone (a migration never ran). Silence is not success.
+        rc, out = run({"db": db, "query": "SELECT value FROM gone", "expect": "900"})
+        ck("rollout sql: missing table -> UNREACHABLE, FOUND(1)",
+           rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
+
+        # MUTANT 18: the database file does not exist. Read-only open must not create it.
+        ghost = os.path.join(tmp, "ghost.sqlite")
+        rc, out = run({"db": ghost, "query": q, "expect": "900"})
+        ck("rollout sql: absent database -> UNREACHABLE, not created",
+           rc == 1 and "UNREACHABLE" in out and not os.path.exists(ghost), "rc=%d" % rc)
+
+        # MUTANT 19: sql without expect proves nothing, same as an exit-0-only verify.
+        rc, out = run({"db": db, "query": q})
+        ck("rollout sql: no expect -> WEAK, FOUND(1)", rc == 1 and "WEAK" in out, "rc=%d" % rc)
+
+        # MUTANT 20: a destructive query must not change the file (read-only open).
+        with open(db, "rb") as fh:
+            before = fh.read()
+        rc, out = run({"db": db, "query": "DELETE FROM settings", "expect": "900"})
+        with open(db, "rb") as fh:
+            after = fh.read()
+        ck("rollout sql: DELETE cannot change the file, UNREACHABLE",
+           before == after and rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
+        con = sqlite3.connect(db)
+        n = con.execute("SELECT count(*) FROM settings").fetchone()[0]
+        con.close()
+        ck("rollout sql: row still there after the DELETE attempt", n == 1, "rows=%d" % n)
+
+
 # -------------------------------------------------------------------- wrap ---
 def test_wrap():
     with tempfile.TemporaryDirectory() as tmp:
@@ -329,6 +396,7 @@ def main():
     test_freshness_glob_decoy()
     test_alert_rail()
     test_rollout()
+    test_rollout_sql()
     test_wrap()
     test_contract()
     test_cli_crashes_loudly()

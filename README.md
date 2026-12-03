@@ -209,6 +209,10 @@ Relative artifact paths resolve against the config file's directory; `verify` an
     "targets": [
       {"name": "hub", "verify": ["ssh", "hub", "grep -o 'ttl=[0-9]*' /etc/app.conf"],
        "expect": "ttl=900"},
+      {"name": "settings db",
+       "sql": {"db": "state/app.sqlite",
+               "query": "SELECT value FROM settings WHERE key='ttl'",
+               "expect": "900"}},
       {"name": "cloud", "not_for_me": "reads the value from the environment"}
     ]
   },
@@ -225,6 +229,13 @@ saying *"I ran"*; `expect` is what makes it say *"the value is here"*.
 
 `expect` is a plain substring, so `ttl=900` also matches `ttl=9000`. When the fact has
 neighbours, use `"expect_regex": "\\bttl=900\\b"` instead — also `verified_ops/rollout.py`.
+
+A target with a `sql` block (and no `verify`) is proven by reading a SQLite value instead of
+running a command. The file is opened read-only (`mode=ro`), and only the **first column of the
+first row** is compared, as exact text, with `expect`. A different value, no row or a NULL is
+`MISSING`; a database that cannot be opened or a query that fails is `UNREACHABLE`; a `sql` block
+without `expect` is `WEAK`. `sqlite3` is imported only when such a target exists
+(`verified_ops/rollout.py`).
 
 `wrap` takes `--timeout-s N`: a job that hangs is killed and announced (`verified_ops/wrap.py`),
 because "still running" is the quietest failure a scheduler can show you.
@@ -290,7 +301,7 @@ If you add a check, add its mutant.
 ## Roadmap
 
 **Now — [v0.1.0](https://github.com/tonydzi/verified-ops-starter/releases/tag/v0.1.0).**
-The three checks (`freshness`, `wrap`, `rollout`), one exit-code contract, 44 self-test checks
+The three checks (`freshness`, `wrap`, `rollout`), one exit-code contract, 53 self-test checks
 each with the mutant that breaks it, CI on three OSes × three Pythons.
 
 **Next**, in the order we would take them:
