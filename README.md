@@ -302,7 +302,7 @@ If you add a check, add its mutant.
 ## Roadmap
 
 **Now — [v0.1.0](https://github.com/tonydzi/verified-ops-starter/releases/tag/v0.1.0).**
-The three checks (`freshness`, `wrap`, `rollout`), one exit-code contract, 64 self-test checks
+The three checks (`freshness`, `wrap`, `rollout`), one exit-code contract, 66 self-test checks
 each with the mutant that breaks it, CI on three OSes × three Pythons.
 
 **Next**, in the order we would take them:
