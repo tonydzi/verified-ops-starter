@@ -448,6 +448,31 @@ def test_rollout_sql():
         ck("rollout sql: relative db resolves against the config dir, from another cwd -> APPLIED",
            rc == 0 and "APPLIED" in out, "rc=%d" % rc)
 
+        # MUTANT 31: a Python bug inside the reader (not a database error) must not be
+        # swallowed as {"error": ...} and reported UNREACHABLE. It should crash the
+        # reader with a non-zero exit, which becomes exit 4.
+        import verified_ops.rollout as rollout
+        crash_child = (
+            "import json\n"
+            "def _boom(*a, **k):\n"
+            "    raise MemoryError('forced')\n"
+            "json.dumps = _boom\n"
+        ) + rollout._SQL_CHILD
+        launcher = (
+            "import sys\n"
+            "import verified_ops.rollout as r\n"
+            "r._SQL_CHILD = sys.argv[2]\n"
+            "from verified_ops.cli import entry\n"
+            "sys.argv = ['verified-ops', 'rollout', '--config', sys.argv[1]]\n"
+            "entry()\n"
+        )
+        p = subprocess.run([PY, "-c", launcher, cfg(tmp, base), crash_child], cwd=HERE,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, PYTHONPATH=HERE))
+        out = p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: reader-side MemoryError -> CRASHED(4), not UNREACHABLE",
+           p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d out=%s" % (p.returncode, out[-400:]))
+
 
 # -------------------------------------------------------------------- wrap ---
 def test_wrap():

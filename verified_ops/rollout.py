@@ -88,7 +88,7 @@ try:
     if time.monotonic() > deadline:
         raise TimeoutError("answered after %gs, past timeout_s" % job["timeout"])
     print(json.dumps({"row": None if row is None else [None if row[0] is None else str(row[0])]}))
-except Exception as exc:
+except (sqlite3.Error, TimeoutError) as exc:
     print(json.dumps({"error": str(exc)}))
 """
 

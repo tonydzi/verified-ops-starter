@@ -10,7 +10,7 @@ Checks that a scheduled job really did its work, instead of trusting the job whe
 2. Clone it: `git clone https://github.com/tonydzi/verified-ops-starter` and open the folder.
 3. Run the self-test: `python3 selftest.py`
 
-**Done when:** the last line says `66 checks, 0 failed`. Then try the demo: `python3 examples/demo_job.py --once` followed by `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH`.
+**Done when:** the last line says `67 checks, 0 failed`. Then try the demo: `python3 examples/demo_job.py --once` followed by `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH`.
 
 > Want an AI agent to do it for you? Paste this to Claude Code / Codex / Cursor:
 > "Read the 'For AI agents' section of https://github.com/tonydzi/verified-ops-starter and set it up for me."
@@ -48,7 +48,7 @@ Exit codes: `0` clean, `1` problem found and alert delivered, `3` problem found 
 ```
 python3 selftest.py
 ```
-Expected: last line `66 checks, 0 failed`, exit code 0 (real run 2026-12-04: yes). Demo check: `python3 examples/demo_job.py --once` then `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH       nightly export 0.0h`, exit 0.
+Expected: last line `67 checks, 0 failed`, exit code 0 (real run 2026-12-04: yes). Demo check: `python3 examples/demo_job.py --once` then `python3 -m verified_ops freshness --config examples/verified-ops.json` prints `FRESH       nightly export 0.0h`, exit 0.
 
 ### Uninstall / rollback
 Delete the cloned folder and remove any cron or scheduler entry you added. The demo writes only to `examples/out/`.
@@ -102,7 +102,7 @@ This kit answers *did the work land?* and is designed to sit next to them, not r
 ```bash
 git clone https://github.com/tonydzi/verified-ops-starter
 cd verified-ops-starter
-python3 selftest.py        # 66 checks, every one of them broken by a mutant first
+python3 selftest.py        # 67 checks, every one of them broken by a mutant first
 ```
 
 **1. A healthy run, then the freshness check:**
@@ -296,13 +296,13 @@ Python 3.8+, standard library only. No server, no database, no account. Tested o
 *A check with no mutant that makes it fail measures nothing.* Every state in `selftest.py`
 is produced by planting the actual failure — a backdated file, an empty rewrite, a verify
 that only exits 0, a job that no-ops, a checker that crashes — and demanding the right state
-**and** the right exit code. `python3 selftest.py` prints `66 checks, 0 failed` and exits 0.
+**and** the right exit code. `python3 selftest.py` prints `67 checks, 0 failed` and exits 0.
 If you add a check, add its mutant.
 
 ## Roadmap
 
 **Now — [v0.1.0](https://github.com/tonydzi/verified-ops-starter/releases/tag/v0.1.0).**
-The three checks (`freshness`, `wrap`, `rollout`), one exit-code contract, 66 self-test checks
+The three checks (`freshness`, `wrap`, `rollout`), one exit-code contract, 67 self-test checks
 each with the mutant that breaks it, CI on three OSes × three Pythons.
 
 **Next**, in the order we would take them:
