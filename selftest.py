@@ -396,6 +396,20 @@ def test_rollout_sql():
         con.close()
         ck("rollout sql: row still there after the DELETE attempt", n == 1, "rows=%d" % n)
 
+        # MUTANT 28: a reader that dies before it prints JSON (here: no usable sqlite3 module)
+        # is the checker crashing. It must not be filed as a finding about the target.
+        broken = os.path.join(tmp, "broken")
+        os.mkdir(broken)
+        with open(os.path.join(broken, "sqlite3.py"), "w") as fh:
+            fh.write("raise ImportError('no _sqlite3 here')\n")
+        base["rollout"]["targets"] = [{"name": "db", "sql": {"db": db, "query": q, "expect": "900"}}]
+        p = subprocess.run([PY, "-m", "verified_ops", "rollout", "--config", cfg(tmp, base)],
+                           cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, PYTHONPATH=HERE + os.pathsep + broken))
+        out = p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: reader dies before answering -> CRASHED(4), not UNREACHABLE",
+           p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d" % p.returncode)
+
 
 # -------------------------------------------------------------------- wrap ---
 def test_wrap():

@@ -91,6 +91,10 @@ except Exception as exc:
 """
 
 
+class _ReaderCrash(RuntimeError):
+    """The sql reader process died or broke its protocol: the checker failed, not the target."""
+
+
 def _skip_blank(q, i):
     """Index of the first character at or after i that is not whitespace or a comment."""
     while i < len(q):
@@ -137,7 +141,10 @@ def _check_sql(spec, out, timeout):
 
     Read-only; only the first row is ever computed (the query is wrapped in
     LIMIT 1). A lock wait or query running past `timeout` seconds is aborted and
-    reported UNREACHABLE (the reader process is killed). Never raises.
+    reported UNREACHABLE (the reader process is killed). A database or query error
+    that the reader reports is UNREACHABLE too. Raises _ReaderCrash only when the
+    reader process itself dies (it exits non-zero, or prints no JSON answer): that
+    is the checker crashing, so it reaches `contract.guard` and exits 4.
     """
     if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
         out["state"] = WEAK
@@ -166,10 +173,15 @@ def _check_sql(spec, out, timeout):
         try:
             reply = json.loads(proc.stdout)
         except ValueError:
-            raise RuntimeError("sql reader failed: %s" % (proc.stderr.strip()[-200:] or "no output"))
+            reply = None
+        if proc.returncode != 0 or not isinstance(reply, dict) or not ("row" in reply or "error" in reply):
+            raise _ReaderCrash("sql reader failed (exit %s): %s"
+                               % (proc.returncode, proc.stderr.strip()[-200:] or "no answer"))
         if "error" in reply:
             raise RuntimeError(reply["error"])
         row = reply["row"]
+    except _ReaderCrash:
+        raise
     except Exception as exc:
         out["state"] = UNREACHABLE
         out["detail"] = "sql did not answer: %s" % exc
@@ -188,7 +200,11 @@ def _check_sql(spec, out, timeout):
 
 
 def check_target(target, timeout=30):
-    """Run one target's verify command (or sql read-back) and judge it. Never raises."""
+    """Run one target's verify command (or sql read-back) and judge it.
+
+    Never raises for a target's own failure; a crash of the sql reader process
+    propagates (see _check_sql).
+    """
     name = target.get("name") or "<unnamed>"
     out = {"name": name, "state": APPLIED, "detail": ""}
 
