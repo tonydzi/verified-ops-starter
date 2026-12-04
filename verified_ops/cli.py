@@ -27,7 +27,8 @@ def _cmd_freshness(args):
 
 def _cmd_rollout(args):
     cfg = _load(args.config)
-    return rollout.run(cfg, dry_run=args.dry_run, as_json=args.json)
+    root = os.path.dirname(os.path.abspath(args.config))
+    return rollout.run(cfg, dry_run=args.dry_run, as_json=args.json, root=root)
 
 
 def _cmd_wrap(args):

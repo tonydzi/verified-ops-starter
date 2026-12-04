@@ -410,6 +410,44 @@ def test_rollout_sql():
         ck("rollout sql: reader dies before answering -> CRASHED(4), not UNREACHABLE",
            p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d" % p.returncode)
 
+        # MUTANT 29: the reader cannot even be started (here: spawn raises EMFILE). The program
+        # being spawned is our own interpreter, so this is the checker failing: exit 4.
+        launcher = ("import errno, subprocess, sys\n"
+                    "real = subprocess.run\n"
+                    "def run(*a, **k):\n"
+                    "    if a and a[0][:1] == [sys.executable] and '-c' in a[0]:\n"
+                    "        raise OSError(errno.EMFILE, 'Too many open files')\n"
+                    "    return real(*a, **k)\n"
+                    "subprocess.run = run\n"
+                    "from verified_ops.cli import entry\n"
+                    "sys.argv = ['verified-ops', 'rollout', '--config', sys.argv[1]]\n"
+                    "entry()\n")
+        p = subprocess.run([PY, "-c", launcher, cfg(tmp, base)], cwd=HERE,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, PYTHONPATH=HERE))
+        out = p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: reader cannot be started -> CRASHED(4), not UNREACHABLE",
+           p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d" % p.returncode)
+
+        # MUTANT 30: a relative "db" resolves against the config file's directory, not the
+        # working directory, so a cron job answers the same from anywhere.
+        conf_dir = os.path.join(tmp, "cfgdir")
+        os.makedirs(os.path.join(conf_dir, "state"))
+        rel_db = os.path.join(conf_dir, "state", "app.sqlite")
+        con = sqlite3.connect(rel_db)
+        con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+        con.execute("INSERT INTO settings VALUES ('ttl', '900')")
+        con.commit()
+        con.close()
+        rel = {"rollout": {"fix": "ttl raised to 900", "targets": [
+            {"name": "db", "sql": {"db": "state/app.sqlite", "query": q, "expect": "900"}}]}}
+        rel_cfg = cfg(conf_dir, rel)
+        elsewhere = os.path.join(tmp, "elsewhere")
+        os.mkdir(elsewhere)
+        rc, out = cli(["rollout", "--config", rel_cfg], cwd=elsewhere)
+        ck("rollout sql: relative db resolves against the config dir, from another cwd -> APPLIED",
+           rc == 0 and "APPLIED" in out, "rc=%d" % rc)
+
 
 # -------------------------------------------------------------------- wrap ---
 def test_wrap():

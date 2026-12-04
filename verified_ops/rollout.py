@@ -36,7 +36,9 @@ Config (JSON, see examples/verified-ops.json):
        ]}}
 
 A target with a "sql" block and no "verify" is proven by reading one database
-value instead of running a command. The file is opened read-only (SQLite
+value instead of running a command. A relative "db" resolves against the config
+file's directory (like freshness artifacts), so a cron job gives the same answer
+from any working directory. The file is opened read-only (SQLite
 "mode=ro"), the query runs, and ONLY THE FIRST COLUMN OF THE FIRST ROW is
 compared, as text and exactly, with the block's "expect". No row, a NULL or a
 different value is MISSING; a database that cannot be opened, a query that
@@ -136,15 +138,17 @@ def _sql_body(query):
     return q
 
 
-def _check_sql(spec, out, timeout):
+def _check_sql(spec, out, timeout, root=None):
     """Judge a "sql" block: first column of the first row, as text, must equal expect.
 
     Read-only; only the first row is ever computed (the query is wrapped in
     LIMIT 1). A lock wait or query running past `timeout` seconds is aborted and
     reported UNREACHABLE (the reader process is killed). A database or query error
-    that the reader reports is UNREACHABLE too. Raises _ReaderCrash only when the
-    reader process itself dies (it exits non-zero, or prints no JSON answer): that
-    is the checker crashing, so it reaches `contract.guard` and exits 4.
+    that the reader reports is UNREACHABLE too. A relative "db" resolves against `root`
+    (the config file's directory) when one is given. Raises _ReaderCrash when the
+    reader process cannot be started (the OS refuses the spawn) or itself dies (it exits
+    non-zero, or prints no JSON answer): that is the checker crashing, so it reaches
+    `contract.guard` and exits 4.
     """
     if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
         out["state"] = WEAK
@@ -163,13 +167,18 @@ def _check_sql(spec, out, timeout):
         # The query runs in a child process: SQLite's progress handler cannot interrupt a
         # single long native function (replace(), printf() ...), but the parent can kill the
         # child. `_SQL_GRACE` is extra time for the child to start before the kill.
-        job = json.dumps({"db": str(spec["db"]), "query": _sql_body(str(spec["query"])),
+        db = str(spec["db"])
+        if root and not os.path.isabs(db):
+            db = os.path.join(root, db)
+        job = json.dumps({"db": db, "query": _sql_body(str(spec["query"])),
                           "timeout": timeout})
         try:
             proc = subprocess.run([sys.executable, "-c", _SQL_CHILD], input=job, text=True,
                                   capture_output=True, timeout=timeout + _SQL_GRACE)
         except subprocess.TimeoutExpired:
             raise TimeoutError("no answer within timeout_s (%gs)" % timeout)
+        except OSError as exc:  # our own interpreter could not be started: the checker failed
+            raise _ReaderCrash("sql reader could not start: %s" % exc)
         try:
             reply = json.loads(proc.stdout)
         except ValueError:
@@ -199,7 +208,7 @@ def _check_sql(spec, out, timeout):
     return out
 
 
-def check_target(target, timeout=30):
+def check_target(target, timeout=30, root=None):
     """Run one target's verify command (or sql read-back) and judge it.
 
     Never raises for a target's own failure; a crash of the sql reader process
@@ -214,7 +223,7 @@ def check_target(target, timeout=30):
         return out
 
     if target.get("sql") is not None and not target.get("verify"):
-        return _check_sql(target["sql"], out, float(target.get("timeout_s", timeout)))
+        return _check_sql(target["sql"], out, float(target.get("timeout_s", timeout)), root)
 
     expect = target.get("expect") or target.get("expect_regex")
     if not expect:
@@ -280,7 +289,7 @@ def report(fix, results):
         fix, len(lines), "\n".join(lines))
 
 
-def run(config, dry_run=False, as_json=False, out=None):
+def run(config, dry_run=False, as_json=False, out=None, root=None):
     import json
     import sys
 
@@ -288,7 +297,7 @@ def run(config, dry_run=False, as_json=False, out=None):
     spec = config.get("rollout") or {}
     fix = spec.get("fix", "<unnamed fix>")
     timeout = float(spec.get("timeout_s", 30))
-    results = [check_target(t, timeout) for t in spec.get("targets", [])]
+    results = [check_target(t, timeout, root) for t in spec.get("targets", [])]
     bad = [r for r in results if r["state"] in _BAD]
     measured = [r for r in results if r["state"] != NOT_FOR_ME]
 
