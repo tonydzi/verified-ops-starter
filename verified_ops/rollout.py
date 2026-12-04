@@ -78,7 +78,12 @@ from pathlib import Path
 job = json.load(sys.stdin)
 try:
     deadline = time.monotonic() + job["timeout"]
-    uri = Path(job["db"]).resolve().as_uri() + "?mode=ro"
+    try:
+        uri = Path(job["db"]).resolve().as_uri() + "?mode=ro"
+    except RecursionError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise sqlite3.OperationalError(str(exc))
     conn = sqlite3.connect(uri, uri=True, timeout=job["timeout"])
     conn.execute("PRAGMA query_only = ON")
     conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)

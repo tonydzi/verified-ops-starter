@@ -454,8 +454,11 @@ def test_rollout_sql():
         import verified_ops.rollout as rollout
         crash_child = (
             "import json\n"
-            "def _boom(*a, **k):\n"
-            "    raise MemoryError('forced')\n"
+            "_real_dumps = json.dumps\n"
+            "def _boom(obj, *a, **k):\n"
+            "    if 'row' in obj:\n"
+            "        raise MemoryError('forced')\n"
+            "    return _real_dumps(obj, *a, **k)\n"
             "json.dumps = _boom\n"
         ) + rollout._SQL_CHILD
         launcher = (
@@ -472,6 +475,49 @@ def test_rollout_sql():
         out = p.stdout.decode("utf-8", "replace")
         ck("rollout sql: reader-side MemoryError -> CRASHED(4), not UNREACHABLE",
            p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d out=%s" % (p.returncode, out[-400:]))
+
+        # MUTANT 32: a database-path resolution failure (e.g. a symlink loop) is a target
+        # finding (UNREACHABLE), not a checker crash (4), so remaining targets still run
+        # and the alert rail delivers.
+        loop_a = os.path.join(tmp, "loop_a.sqlite")
+        loop_b = os.path.join(tmp, "loop_b.sqlite")
+        alert_file = os.path.join(tmp, "loop_alert.txt")
+        alert_cmd = [PY, "-c", "import sys;open(%r,'w').write(sys.stdin.read())" % alert_file]
+        two_targets = {
+            "rollout": {
+                "fix": "ttl raised to 900",
+                "targets": [
+                    {"name": "loop_db", "sql": {"db": loop_a, "query": q, "expect": "900"}},
+                    {"name": "good_db", "sql": {"db": db, "query": q, "expect": "900"}},
+                ],
+            },
+            "alert": {"command": alert_cmd},
+        }
+        try:
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+            can_symlink = True
+        except OSError:
+            can_symlink = False
+        if can_symlink:
+            rc, out = cli(["rollout", "--config", cfg(tmp, two_targets)])
+        else:
+            loop_child = (
+                "from pathlib import Path\n"
+                "_real_resolve = Path.resolve\n"
+                "def _loop(self, *a, **k):\n"
+                "    if 'loop_a.sqlite' in str(self):\n"
+                "        raise RuntimeError('Symlink loop from %r' % str(self))\n"
+                "    return _real_resolve(self, *a, **k)\n"
+                "Path.resolve = _loop\n"
+            ) + rollout._SQL_CHILD
+            p = subprocess.run([PY, "-c", launcher, cfg(tmp, two_targets), loop_child], cwd=HERE,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               env=dict(os.environ, PYTHONPATH=HERE))
+            rc, out = p.returncode, p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: db path resolution failure -> UNREACHABLE, second target runs, alert delivered -> FOUND(1)",
+           rc == 1 and "UNREACHABLE" in out and "APPLIED" in out and os.path.exists(alert_file),
+           "rc=%d" % rc)
 
 
 # -------------------------------------------------------------------- wrap ---
