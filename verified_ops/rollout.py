@@ -25,13 +25,32 @@ Config (JSON, see examples/verified-ops.json):
          {"name": "hub",
           "verify": ["ssh", "hub", "grep -o 'ttl=[0-9]*' /etc/app.conf"],
           "expect": "ttl=900"},
+         {"name": "db",
+          "sql": {"db": "state/app.sqlite",
+                  "query": "SELECT value FROM settings WHERE key='ttl'",
+                  "expect": "900"}},   # read-only SQLite read-back, no verify command
          {"name": "laptop",
           "verify": ["cat", "/etc/app.conf"],
           "expect": "ttl=900",
           "not_for_me": "runs the cloud config, no local file"}   # explicit opt-out
        ]}}
+
+A target with a "sql" block and no "verify" is proven by reading one database
+value instead of running a command. A relative "db" resolves against the config
+file's directory (like freshness artifacts), so a cron job gives the same answer
+from any working directory. The file is opened read-only (SQLite
+"mode=ro"), the query runs, and ONLY THE FIRST COLUMN OF THE FIRST ROW is
+compared, as text and exactly, with the block's "expect". No row, a NULL or a
+different value is MISSING; a database that cannot be opened, a query that
+fails or one still running after the target's timeout_s is UNREACHABLE; a
+"sql" block without "expect", or whose query does not start with SELECT or
+WITH, is WEAK (mode=ro alone would still let VACUUM INTO write a copy).
+The query runs in a child process that is killed after timeout_s (plus a
+start-up allowance), so even a single long SQL function cannot hang the rollout.
+sqlite3 is imported only when such a target exists.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -49,8 +68,180 @@ NOT_FOR_ME = "NOT_FOR_ME"
 _BAD = (MISSING, UNREACHABLE, WEAK)
 
 
-def check_target(target, timeout=30):
-    """Run one target's verify command and judge it. Never raises."""
+_SQL_GRACE = 1.0  # seconds a "sql" reader process gets to start, on top of timeout_s
+
+_DETAIL_LIMIT = 200  # bytes of a read-back value shown in a message
+
+
+def _detail(value, limit=_DETAIL_LIMIT):
+    """Bound a read-back value for a message.
+
+    The full text still drives the comparison. Only the copy that reaches a
+    report is shortened, because a report becomes an alert command argument and
+    a huge value in the database would otherwise exceed the OS argument limit
+    and stop delivery of every finding.
+    """
+    text = value if isinstance(value, str) else str(value)
+    if len(text) <= limit:
+        return text
+    return "%s... (%d bytes)" % (text[:limit], len(text))
+
+
+# Runs in the child process: reads job JSON on stdin, prints {"row": [first column as text]},
+# {"row": null} or {"error": "..."}.
+_SQL_CHILD = r"""
+import json, sqlite3, sys, time
+from pathlib import Path
+job = json.load(sys.stdin)
+try:
+    deadline = time.monotonic() + job["timeout"]
+    try:
+        uri = Path(job["db"]).resolve().as_uri() + "?mode=ro"
+    except RecursionError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise sqlite3.OperationalError(str(exc))
+    conn = sqlite3.connect(uri, uri=True, timeout=job["timeout"])
+    conn.execute("PRAGMA query_only = ON")
+    conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+    # LIMIT 1 at the SQL level: a later row must never be computed, so it cannot fail
+    row = conn.execute("SELECT * FROM (%s\n) LIMIT 1" % job["query"]).fetchone()
+    conn.close()
+    if time.monotonic() > deadline:
+        raise TimeoutError("answered after %gs, past timeout_s" % job["timeout"])
+    print(json.dumps({"row": None if row is None else [None if row[0] is None else str(row[0])]}))
+except (sqlite3.Error, TimeoutError) as exc:
+    print(json.dumps({"error": str(exc)}))
+"""
+
+
+class _ReaderCrash(RuntimeError):
+    """The sql reader process died or broke its protocol: the checker failed, not the target."""
+
+
+class _SqlReportedError(RuntimeError):
+    """The reader ran and reported a database or query error (a target finding)."""
+
+
+def _skip_blank(q, i):
+    """Index of the first character at or after i that is not whitespace or a comment."""
+    while i < len(q):
+        if q[i].isspace():
+            i += 1
+        elif q.startswith("--", i):
+            j = q.find("\n", i)
+            i = len(q) if j < 0 else j + 1
+        elif q.startswith("/*", i):
+            j = q.find("*/", i + 2)
+            i = len(q) if j < 0 else j + 2
+        else:
+            break
+    return i
+
+
+def _sql_body(query):
+    """The query without a trailing ';' (and any comment after it), so it can be wrapped.
+
+    Quotes and comments are skipped, so a ';' inside a string is left alone. A ';' followed
+    by a second statement is also left alone; SQLite then refuses it.
+    """
+    q = query.strip()
+    i = 0
+    while i < len(q):
+        c = q[i]
+        if c in "'\"`[":
+            end = "]" if c == "[" else c
+            j = q.find(end, i + 1)
+            while c != "[" and j >= 0 and q.startswith(c, j + 1):  # doubled quote escapes
+                j = q.find(c, j + 2)
+            i = len(q) if j < 0 else j + 1
+        elif q.startswith("--", i) or q.startswith("/*", i):
+            i = _skip_blank(q, i)
+        elif c == ";":
+            return q[:i] if _skip_blank(q, i + 1) >= len(q) else q
+        else:
+            i += 1
+    return q
+
+
+def _check_sql(spec, out, timeout, root=None):
+    """Judge a "sql" block: first column of the first row, as text, must equal expect.
+
+    Read-only; only the first row is ever computed (the query is wrapped in
+    LIMIT 1). A lock wait or query running past `timeout` seconds is aborted and
+    reported UNREACHABLE (the reader process is killed). A database or query error
+    that the reader reports is UNREACHABLE too. A relative "db" resolves against `root`
+    (the config file's directory) when one is given. Raises _ReaderCrash when the
+    reader process cannot be started (the OS refuses the spawn) or itself dies (it exits
+    non-zero, or prints no JSON answer): that is the checker crashing, so it reaches
+    `contract.guard` and exits 4. Any other parent-side failure while reading the answer
+    (a decode error, `MemoryError` on a huge value) is a crash for the same reason: only
+    a timeout or an error the reader itself reports is a finding about the target.
+    """
+    if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
+        out["state"] = WEAK
+        out["detail"] = "'sql' needs 'db' and 'query'"
+        return out
+    expect = spec.get("expect")
+    if expect is None or expect == "":
+        out["state"] = WEAK
+        out["detail"] = "no 'expect' declared in 'sql' -- a query that runs proves nothing"
+        return out
+    if not re.match(r"\s*(select|with)\b", str(spec["query"]), re.IGNORECASE):
+        out["state"] = WEAK
+        out["detail"] = "'sql' query must start with SELECT or WITH (read-only)"
+        return out
+    try:
+        # The query runs in a child process: SQLite's progress handler cannot interrupt a
+        # single long native function (replace(), printf() ...), but the parent can kill the
+        # child. `_SQL_GRACE` is extra time for the child to start before the kill.
+        db = str(spec["db"])
+        if root and not os.path.isabs(db):
+            db = os.path.join(root, db)
+        job = json.dumps({"db": db, "query": _sql_body(str(spec["query"])),
+                          "timeout": timeout})
+        try:
+            proc = subprocess.run([sys.executable, "-c", _SQL_CHILD], input=job, text=True,
+                                  capture_output=True, timeout=timeout + _SQL_GRACE)
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("no answer within timeout_s (%gs)" % timeout)
+        except OSError as exc:  # our own interpreter could not be started: the checker failed
+            raise _ReaderCrash("sql reader could not start: %s" % exc)
+        try:
+            reply = json.loads(proc.stdout)
+        except ValueError:
+            reply = None
+        if proc.returncode != 0 or not isinstance(reply, dict) or not ("row" in reply or "error" in reply):
+            raise _ReaderCrash("sql reader failed (exit %s): %s"
+                               % (proc.returncode, proc.stderr.strip()[-200:] or "no answer"))
+        if "error" in reply:
+            raise _SqlReportedError(reply["error"])
+        row = reply["row"]
+    except _ReaderCrash:
+        raise
+    except (TimeoutError, _SqlReportedError) as exc:
+        out["state"] = UNREACHABLE
+        out["detail"] = "sql did not answer: %s" % _detail(exc)
+        return out
+    if row is None or row[0] is None:
+        out["state"] = MISSING
+        out["detail"] = "query returned no value"
+        return out
+    got = str(row[0])
+    if got != str(expect):
+        out["state"] = MISSING
+        out["detail"] = "read %r, expected %r" % (_detail(got), _detail(str(expect)))
+        return out
+    out["detail"] = "read %r" % _detail(got)
+    return out
+
+
+def check_target(target, timeout=30, root=None):
+    """Run one target's verify command (or sql read-back) and judge it.
+
+    Never raises for a target's own failure; a crash of the sql reader process
+    propagates (see _check_sql).
+    """
     name = target.get("name") or "<unnamed>"
     out = {"name": name, "state": APPLIED, "detail": ""}
 
@@ -58,6 +249,9 @@ def check_target(target, timeout=30):
         out["state"] = NOT_FOR_ME
         out["detail"] = str(target["not_for_me"])
         return out
+
+    if target.get("sql") is not None and not target.get("verify"):
+        return _check_sql(target["sql"], out, float(target.get("timeout_s", timeout)), root)
 
     expect = target.get("expect") or target.get("expect_regex")
     if not expect:
@@ -84,9 +278,12 @@ def check_target(target, timeout=30):
             stderr=subprocess.STDOUT,
             timeout=float(target.get("timeout_s", timeout)),
         )
-    except Exception as exc:
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # The command could not be run or did not answer: a finding about the target,
+        # the same way the sql reader treats a timeout. Anything else here is the
+        # checker itself failing, so it propagates to contract.guard (exit 4).
         out["state"] = UNREACHABLE
-        out["detail"] = "verify did not answer: %s" % exc
+        out["detail"] = "verify did not answer: %s" % _detail(exc)
         return out
 
     body = p.stdout.decode("utf-8", "replace")
@@ -123,7 +320,7 @@ def report(fix, results):
         fix, len(lines), "\n".join(lines))
 
 
-def run(config, dry_run=False, as_json=False, out=None):
+def run(config, dry_run=False, as_json=False, out=None, root=None):
     import json
     import sys
 
@@ -131,7 +328,7 @@ def run(config, dry_run=False, as_json=False, out=None):
     spec = config.get("rollout") or {}
     fix = spec.get("fix", "<unnamed fix>")
     timeout = float(spec.get("timeout_s", 30))
-    results = [check_target(t, timeout) for t in spec.get("targets", [])]
+    results = [check_target(t, timeout, root) for t in spec.get("targets", [])]
     bad = [r for r in results if r["state"] in _BAD]
     measured = [r for r in results if r["state"] != NOT_FOR_ME]
 

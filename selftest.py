@@ -244,7 +244,360 @@ def test_rollout():
         ck("rollout: no targets -> CRASHED(4)", rc == 4, "rc=%d" % rc)
 
 
+# -------------------------------------------------------------- rollout sql ---
+def test_rollout_sql():
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "app.sqlite")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+        con.execute("INSERT INTO settings VALUES ('ttl', '900')")
+        con.commit()
+        con.close()
+        q = "SELECT value FROM settings WHERE key='ttl'"
+        base = {"rollout": {"fix": "ttl raised to 900", "targets": []}}
+
+        def run(sql, **extra):
+            t = {"name": "db", "sql": sql}
+            t.update(extra)
+            base["rollout"]["targets"] = [t]
+            return cli(["rollout", "--config", cfg(tmp, base)])
+
+        rc, out = run({"db": db, "query": q, "expect": "900"})
+        ck("rollout sql: value present -> APPLIED, CLEAN(0)", rc == 0 and "APPLIED" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 14: the row holds the wrong value. A comparison that always passes dies here.
+        rc, out = run({"db": db, "query": q, "expect": "60"})
+        ck("rollout sql: wrong value -> MISSING, FOUND(1)", rc == 1 and "MISSING" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 15: the neighbour. "90" must not match "900" (exact, not substring).
+        rc, out = run({"db": db, "query": q, "expect": "90"})
+        ck("rollout sql: expect is exact, not a substring -> MISSING", rc == 1 and "MISSING" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 16: the query finds no row at all.
+        rc, out = run({"db": db, "query": "SELECT value FROM settings WHERE key='nope'",
+                       "expect": "900"})
+        ck("rollout sql: no row -> MISSING, FOUND(1)", rc == 1 and "MISSING" in out, "rc=%d" % rc)
+
+        # MUTANT 17: the table is gone (a migration never ran). Silence is not success.
+        rc, out = run({"db": db, "query": "SELECT value FROM gone", "expect": "900"})
+        ck("rollout sql: missing table -> UNREACHABLE, FOUND(1)",
+           rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
+
+        # MUTANT 18: the database file does not exist. Read-only open must not create it.
+        ghost = os.path.join(tmp, "ghost.sqlite")
+        rc, out = run({"db": ghost, "query": q, "expect": "900"})
+        ck("rollout sql: absent database -> UNREACHABLE, not created",
+           rc == 1 and "UNREACHABLE" in out and not os.path.exists(ghost), "rc=%d" % rc)
+
+        # MUTANT 19: sql without expect proves nothing, same as an exit-0-only verify.
+        rc, out = run({"db": db, "query": q})
+        ck("rollout sql: no expect -> WEAK, FOUND(1)", rc == 1 and "WEAK" in out, "rc=%d" % rc)
+
+        # MUTANT 20: a destructive statement is refused before it runs (WEAK) and the file
+        # is byte-identical afterwards.
+        def untouched(sql, state, name, **extra):
+            with open(db, "rb") as fh:
+                before = fh.read()
+            rc, out = run(sql, **extra)
+            with open(db, "rb") as fh:
+                after = fh.read()
+            ck(name, before == after and rc == 1 and state in out, "rc=%d" % rc)
+
+        untouched({"db": db, "query": "DELETE FROM settings", "expect": "900"}, "WEAK",
+                  "rollout sql: DELETE refused, file unchanged -> WEAK")
+
+        # MUTANT 21: a WITH ... DELETE passes the keyword gate. What stops it here is the
+        # `SELECT * FROM (...) LIMIT 1` wrapper in rollout.py: the wrapped text is a syntax
+        # error, so it never runs. mode=ro and query_only are a second layer this case does
+        # not reach.
+        untouched({"db": db, "query": "WITH t AS (SELECT 1) DELETE FROM settings",
+                   "expect": "900"}, "UNREACHABLE",
+                  "rollout sql: WITH...DELETE cannot change the file -> UNREACHABLE")
+
+        # MUTANT 22: mode=ro does not stop VACUUM INTO from writing a copy of the database.
+        copy = os.path.join(tmp, "copy.sqlite")
+        rc, out = run({"db": db, "query": "VACUUM INTO '%s'" % copy.replace("'", "''"),
+                       "expect": "900"})
+        ck("rollout sql: VACUUM INTO refused, no copy written -> WEAK",
+           rc == 1 and "WEAK" in out and not os.path.exists(copy), "rc=%d" % rc)
+
+        # MUTANT 23: a query that never ends must hit the target's timeout_s, not hang the
+        # whole rollout.
+        runaway = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) "
+                   "SELECT count(*) FROM c")
+        base["rollout"]["targets"] = [{"name": "db", "timeout_s": 0.3,
+                                       "sql": {"db": db, "query": runaway, "expect": "1"}}]
+        t0 = time.time()
+        try:
+            p = subprocess.run([PY, "-m", "verified_ops", "rollout", "--config", cfg(tmp, base)],
+                               cwd=HERE, env=dict(os.environ, PYTHONPATH=HERE), timeout=30,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            rc, out = p.returncode, p.stdout.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            rc, out = -1, "hung"
+        ck("rollout sql: runaway query hits timeout_s -> UNREACHABLE, FOUND(1)",
+           rc == 1 and "UNREACHABLE" in out and time.time() - t0 < 20,
+           "rc=%d %.1fs" % (rc, time.time() - t0))
+
+        # MUTANT 24: only the first row is read. A later row that cannot even be computed
+        # (abs of the smallest integer overflows) must not turn good evidence into UNREACHABLE.
+        db2 = os.path.join(tmp, "readings.sqlite")
+        con = sqlite3.connect(db2)
+        con.execute("CREATE TABLE readings (v INTEGER)")
+        con.executemany("INSERT INTO readings VALUES (?)", [(900,), (-9223372036854775808,)])
+        con.commit()
+        con.close()
+        rc, out = run({"db": db2, "query": "SELECT abs(v) FROM readings ORDER BY rowid",
+                       "expect": "900"})
+        ck("rollout sql: only the first row is computed -> APPLIED", rc == 0 and "APPLIED" in out,
+           "rc=%d" % rc)
+
+        # MUTANT 26: a huge value in the database must not stop delivery. The report
+        # becomes an alert command argument, so only a bounded copy may reach it while
+        # the comparison still sees the whole value.
+        con = sqlite3.connect(db2)
+        con.execute("INSERT INTO readings VALUES (?)", ("x" * 200000,))
+        con.commit()
+        con.close()
+        sentinel = os.path.join(tmp, "huge-delivered.txt")
+        huge = {"rollout": {"fix": "huge value", "targets": [
+                    {"name": "db", "sql": {"db": db2, "query": "SELECT v FROM readings WHERE rowid = 3",
+                                           "expect": "small"}}]},
+                "alert": {"command": [PY, "-c",
+                          "import sys;open(%r,'w').write(str(len(sys.stdin.read())))" % sentinel]}}
+        rc, out = cli(["rollout", "--config", cfg(tmp, huge)])
+        ck("rollout sql: huge value still delivers the finding",
+           rc == 1 and os.path.exists(sentinel), "rc=%d" % rc)
+        ck("rollout sql: huge value is bounded in the report",
+           "(200000 bytes)" in out, out.strip()[:120])
+
+        # MUTANT 25: another process holds a lock. The wait must follow timeout_s, not
+        # SQLite's own 5 s default.
+        locker = sqlite3.connect(db2, isolation_level=None)
+        locker.execute("BEGIN EXCLUSIVE")
+        base["rollout"]["targets"] = [{"name": "db", "timeout_s": 0.3,
+                                       "sql": {"db": db2, "query": "SELECT count(*) FROM readings",
+                                               "expect": "2"}}]
+        t0 = time.time()
+        rc, out = cli(["rollout", "--config", cfg(tmp, base)])
+        waited = time.time() - t0
+        locker.execute("ROLLBACK")
+        locker.close()
+        ck("rollout sql: locked database waits timeout_s, not 5 s -> UNREACHABLE",
+           rc == 1 and "UNREACHABLE" in out and waited < 3, "rc=%d %.1fs" % (rc, waited))
+
+        # MUTANT 26: one native SQL function that runs for ages never reaches the progress
+        # handler, so timeout_s has to be enforced from outside the query.
+        slow = ("SELECT length(replace(printf('%.*c',10000000,'a'),"
+                "printf('%.*c',50000,'a')||'b','x'))")
+        base["rollout"]["targets"] = [{"name": "db", "timeout_s": 0.3,
+                                       "sql": {"db": db, "query": slow, "expect": "10000000"}}]
+        t0 = time.time()
+        rc, out = cli(["rollout", "--config", cfg(tmp, base)])
+        waited = time.time() - t0
+        ck("rollout sql: one slow native function hits timeout_s -> UNREACHABLE",
+           rc == 1 and "UNREACHABLE" in out and waited < 5, "rc=%d %.1fs" % (rc, waited))
+
+        # MUTANT 27: a ';' followed by a comment is still just a terminator.
+        for tail in ("; -- read back TTL", ";\n/* done */", " ; "):
+            rc, out = run({"db": db, "query": q + tail, "expect": "900"})
+            ck("rollout sql: terminator before %r -> APPLIED" % tail.strip(),
+               rc == 0 and "APPLIED" in out, "rc=%d" % rc)
+        rc, out = run({"db": db, "query": "SELECT 'a;b' || value FROM settings; -- x",
+                       "expect": "a;b900"})
+        ck("rollout sql: ';' inside a string is kept -> APPLIED", rc == 0 and "APPLIED" in out,
+           "rc=%d" % rc)
+
+        con = sqlite3.connect(db)
+        n = con.execute("SELECT count(*) FROM settings").fetchone()[0]
+        con.close()
+        ck("rollout sql: row still there after the DELETE attempt", n == 1, "rows=%d" % n)
+
+        # MUTANT 28: a reader that dies before it prints JSON (here: no usable sqlite3 module)
+        # is the checker crashing. It must not be filed as a finding about the target.
+        broken = os.path.join(tmp, "broken")
+        os.mkdir(broken)
+        with open(os.path.join(broken, "sqlite3.py"), "w") as fh:
+            fh.write("raise ImportError('no _sqlite3 here')\n")
+        base["rollout"]["targets"] = [{"name": "db", "sql": {"db": db, "query": q, "expect": "900"}}]
+        p = subprocess.run([PY, "-m", "verified_ops", "rollout", "--config", cfg(tmp, base)],
+                           cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, PYTHONPATH=HERE + os.pathsep + broken))
+        out = p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: reader dies before answering -> CRASHED(4), not UNREACHABLE",
+           p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d" % p.returncode)
+
+        # MUTANT 29: the reader cannot even be started (here: spawn raises EMFILE). The program
+        # being spawned is our own interpreter, so this is the checker failing: exit 4.
+        launcher = ("import errno, subprocess, sys\n"
+                    "real = subprocess.run\n"
+                    "def run(*a, **k):\n"
+                    "    if a and a[0][:1] == [sys.executable] and '-c' in a[0]:\n"
+                    "        raise OSError(errno.EMFILE, 'Too many open files')\n"
+                    "    return real(*a, **k)\n"
+                    "subprocess.run = run\n"
+                    "from verified_ops.cli import entry\n"
+                    "sys.argv = ['verified-ops', 'rollout', '--config', sys.argv[1]]\n"
+                    "entry()\n")
+        p = subprocess.run([PY, "-c", launcher, cfg(tmp, base)], cwd=HERE,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, PYTHONPATH=HERE))
+        out = p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: reader cannot be started -> CRASHED(4), not UNREACHABLE",
+           p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d" % p.returncode)
+
+        # MUTANT 30: a relative "db" resolves against the config file's directory, not the
+        # working directory, so a cron job answers the same from anywhere.
+        conf_dir = os.path.join(tmp, "cfgdir")
+        os.makedirs(os.path.join(conf_dir, "state"))
+        rel_db = os.path.join(conf_dir, "state", "app.sqlite")
+        con = sqlite3.connect(rel_db)
+        con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+        con.execute("INSERT INTO settings VALUES ('ttl', '900')")
+        con.commit()
+        con.close()
+        rel = {"rollout": {"fix": "ttl raised to 900", "targets": [
+            {"name": "db", "sql": {"db": "state/app.sqlite", "query": q, "expect": "900"}}]}}
+        rel_cfg = cfg(conf_dir, rel)
+        elsewhere = os.path.join(tmp, "elsewhere")
+        os.mkdir(elsewhere)
+        rc, out = cli(["rollout", "--config", rel_cfg], cwd=elsewhere)
+        ck("rollout sql: relative db resolves against the config dir, from another cwd -> APPLIED",
+           rc == 0 and "APPLIED" in out, "rc=%d" % rc)
+
+        # MUTANT 31: a Python bug inside the reader (not a database error) must not be
+        # swallowed as {"error": ...} and reported UNREACHABLE. It should crash the
+        # reader with a non-zero exit, which becomes exit 4.
+        import verified_ops.rollout as rollout
+        crash_child = (
+            "import json\n"
+            "_real_dumps = json.dumps\n"
+            "def _boom(obj, *a, **k):\n"
+            "    if 'row' in obj:\n"
+            "        raise MemoryError('forced')\n"
+            "    return _real_dumps(obj, *a, **k)\n"
+            "json.dumps = _boom\n"
+        ) + rollout._SQL_CHILD
+        launcher = (
+            "import sys\n"
+            "import verified_ops.rollout as r\n"
+            "r._SQL_CHILD = sys.argv[2]\n"
+            "from verified_ops.cli import entry\n"
+            "sys.argv = ['verified-ops', 'rollout', '--config', sys.argv[1]]\n"
+            "entry()\n"
+        )
+        p = subprocess.run([PY, "-c", launcher, cfg(tmp, base), crash_child], cwd=HERE,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, PYTHONPATH=HERE))
+        out = p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: reader-side MemoryError -> CRASHED(4), not UNREACHABLE",
+           p.returncode == 4 and "UNREACHABLE" not in out, "rc=%d out=%s" % (p.returncode, out[-400:]))
+
+        # MUTANT 32: a database-path resolution failure (e.g. a symlink loop) is a target
+        # finding (UNREACHABLE), not a checker crash (4), so remaining targets still run
+        # and the alert rail delivers.
+        loop_a = os.path.join(tmp, "loop_a.sqlite")
+        loop_b = os.path.join(tmp, "loop_b.sqlite")
+        alert_file = os.path.join(tmp, "loop_alert.txt")
+        alert_cmd = [PY, "-c", "import sys;open(%r,'w').write(sys.stdin.read())" % alert_file]
+        two_targets = {
+            "rollout": {
+                "fix": "ttl raised to 900",
+                "targets": [
+                    {"name": "loop_db", "sql": {"db": loop_a, "query": q, "expect": "900"}},
+                    {"name": "good_db", "sql": {"db": db, "query": q, "expect": "900"}},
+                ],
+            },
+            "alert": {"command": alert_cmd},
+        }
+        try:
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+            can_symlink = True
+        except OSError:
+            can_symlink = False
+        if can_symlink:
+            rc, out = cli(["rollout", "--config", cfg(tmp, two_targets)])
+        else:
+            loop_child = (
+                "from pathlib import Path\n"
+                "_real_resolve = Path.resolve\n"
+                "def _loop(self, *a, **k):\n"
+                "    if 'loop_a.sqlite' in str(self):\n"
+                "        raise RuntimeError('Symlink loop from %r' % str(self))\n"
+                "    return _real_resolve(self, *a, **k)\n"
+                "Path.resolve = _loop\n"
+            ) + rollout._SQL_CHILD
+            p = subprocess.run([PY, "-c", launcher, cfg(tmp, two_targets), loop_child], cwd=HERE,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               env=dict(os.environ, PYTHONPATH=HERE))
+            rc, out = p.returncode, p.stdout.decode("utf-8", "replace")
+        ck("rollout sql: db path resolution failure -> UNREACHABLE, second target runs, alert delivered -> FOUND(1)",
+           rc == 1 and "UNREACHABLE" in out and "APPLIED" in out and os.path.exists(alert_file),
+           "rc=%d" % rc)
+
+
 # -------------------------------------------------------------------- wrap ---
+def test_reader_parent_failure_is_a_crash():
+    """MUTANT: the reader answered, but the parent failed while reading the answer.
+
+    A decode error or a MemoryError on a huge value happens in the parent, not in
+    the target. That is the checker crashing, so it must reach contract.guard and
+    exit 4. Reporting it as UNREACHABLE(1) would blame the database for a checker
+    that ran out of memory.
+    """
+    import sqlite3
+    from verified_ops import rollout as R
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "app.sqlite")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+        con.execute("INSERT INTO settings VALUES ('ttl', '900')")
+        con.commit()
+        con.close()
+
+        saved = R.json.loads
+
+        def boom(*a, **k):
+            raise MemoryError("cannot allocate")
+
+        R.json.loads = boom
+        name = "rollout sql: parent-side read failure -> crash (guard -> 4), not a finding"
+        try:
+            target = {"name": "db", "sql": {"db": db, "query": "SELECT value FROM settings WHERE key='ttl'",
+                                            "expect": "900"}}
+            try:
+                out = R.check_target(target, timeout=10)
+            except MemoryError:
+                ck(name, True)
+            except BaseException as exc:  # noqa: BLE001 - the test wants to see anything else
+                ck(name, False, "raised %r" % (exc,))
+            else:
+                ck(name, False, "returned state=%r" % (out.get("state"),))
+        finally:
+            R.json.loads = saved
+
+
+def test_verify_command_that_cannot_run_is_a_finding():
+    """MUTANT: a verify command that does not exist is an unreachable target, not a crash.
+
+    The checker is fine; the target's command is not there. That is UNREACHABLE(1),
+    the same as a timeout -- if it were CRASHED(4) a typo in one target would hide
+    the findings of every other target behind a checker crash.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        c = cfg(tmp, {"rollout": {"fix": "x", "targets": [
+            {"name": "gone", "verify": [os.path.join(tmp, "not-created-binary")], "expect": "ok"}]}})
+        rc, out = cli(["rollout", "--config", c])
+        ck("rollout verify: command that cannot run -> UNREACHABLE, FOUND(1), not CRASHED(4)",
+           rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
+
+
 def test_wrap():
     with tempfile.TemporaryDirectory() as tmp:
         art = os.path.join(tmp, "out.json")
@@ -329,6 +682,9 @@ def main():
     test_freshness_glob_decoy()
     test_alert_rail()
     test_rollout()
+    test_rollout_sql()
+    test_reader_parent_failure_is_a_crash()
+    test_verify_command_that_cannot_run_is_a_finding()
     test_wrap()
     test_contract()
     test_cli_crashes_loudly()
