@@ -540,6 +540,47 @@ def test_rollout_sql():
 
 
 # -------------------------------------------------------------------- wrap ---
+def test_reader_parent_failure_is_a_crash():
+    """MUTANT: the reader answered, but the parent failed while reading the answer.
+
+    A decode error or a MemoryError on a huge value happens in the parent, not in
+    the target. That is the checker crashing, so it must reach contract.guard and
+    exit 4. Reporting it as UNREACHABLE(1) would blame the database for a checker
+    that ran out of memory.
+    """
+    import sqlite3
+    from verified_ops import rollout as R
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "app.sqlite")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+        con.execute("INSERT INTO settings VALUES ('ttl', '900')")
+        con.commit()
+        con.close()
+
+        saved = R.json.loads
+
+        def boom(*a, **k):
+            raise MemoryError("cannot allocate")
+
+        R.json.loads = boom
+        name = "rollout sql: parent-side read failure -> crash (guard -> 4), not a finding"
+        try:
+            target = {"name": "db", "sql": {"db": db, "query": "SELECT value FROM settings WHERE key='ttl'",
+                                            "expect": "900"}}
+            try:
+                out = R.check_target(target, timeout=10)
+            except MemoryError:
+                ck(name, True)
+            except BaseException as exc:  # noqa: BLE001 - the test wants to see anything else
+                ck(name, False, "raised %r" % (exc,))
+            else:
+                ck(name, False, "returned state=%r" % (out.get("state"),))
+        finally:
+            R.json.loads = saved
+
+
 def test_wrap():
     with tempfile.TemporaryDirectory() as tmp:
         art = os.path.join(tmp, "out.json")
@@ -625,6 +666,7 @@ def main():
     test_alert_rail()
     test_rollout()
     test_rollout_sql()
+    test_reader_parent_failure_is_a_crash()
     test_wrap()
     test_contract()
     test_cli_crashes_loudly()

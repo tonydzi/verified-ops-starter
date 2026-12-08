@@ -119,6 +119,10 @@ class _ReaderCrash(RuntimeError):
     """The sql reader process died or broke its protocol: the checker failed, not the target."""
 
 
+class _SqlReportedError(RuntimeError):
+    """The reader ran and reported a database or query error (a target finding)."""
+
+
 def _skip_blank(q, i):
     """Index of the first character at or after i that is not whitespace or a comment."""
     while i < len(q):
@@ -170,7 +174,9 @@ def _check_sql(spec, out, timeout, root=None):
     (the config file's directory) when one is given. Raises _ReaderCrash when the
     reader process cannot be started (the OS refuses the spawn) or itself dies (it exits
     non-zero, or prints no JSON answer): that is the checker crashing, so it reaches
-    `contract.guard` and exits 4.
+    `contract.guard` and exits 4. Any other parent-side failure while reading the answer
+    (a decode error, `MemoryError` on a huge value) is a crash for the same reason: only
+    a timeout or an error the reader itself reports is a finding about the target.
     """
     if not isinstance(spec, dict) or not spec.get("db") or not spec.get("query"):
         out["state"] = WEAK
@@ -209,13 +215,13 @@ def _check_sql(spec, out, timeout, root=None):
             raise _ReaderCrash("sql reader failed (exit %s): %s"
                                % (proc.returncode, proc.stderr.strip()[-200:] or "no answer"))
         if "error" in reply:
-            raise RuntimeError(reply["error"])
+            raise _SqlReportedError(reply["error"])
         row = reply["row"]
     except _ReaderCrash:
         raise
-    except Exception as exc:
+    except (TimeoutError, _SqlReportedError) as exc:
         out["state"] = UNREACHABLE
-        out["detail"] = "sql did not answer: %s" % exc
+        out["detail"] = "sql did not answer: %s" % _detail(exc)
         return out
     if row is None or row[0] is None:
         out["state"] = MISSING
@@ -272,9 +278,9 @@ def check_target(target, timeout=30, root=None):
             stderr=subprocess.STDOUT,
             timeout=float(target.get("timeout_s", timeout)),
         )
-    except Exception as exc:
+    except subprocess.TimeoutExpired as exc:
         out["state"] = UNREACHABLE
-        out["detail"] = "verify did not answer: %s" % exc
+        out["detail"] = "verify did not answer: %s" % _detail(exc)
         return out
 
     body = p.stdout.decode("utf-8", "replace")
