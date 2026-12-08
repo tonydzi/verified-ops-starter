@@ -310,8 +310,10 @@ def test_rollout_sql():
         untouched({"db": db, "query": "DELETE FROM settings", "expect": "900"}, "WEAK",
                   "rollout sql: DELETE refused, file unchanged -> WEAK")
 
-        # MUTANT 21: a WITH ... DELETE passes the keyword gate; the read-only open and
-        # query_only must still stop it.
+        # MUTANT 21: a WITH ... DELETE passes the keyword gate. What stops it here is the
+        # `SELECT * FROM (...) LIMIT 1` wrapper in rollout.py: the wrapped text is a syntax
+        # error, so it never runs. mode=ro and query_only are a second layer this case does
+        # not reach.
         untouched({"db": db, "query": "WITH t AS (SELECT 1) DELETE FROM settings",
                    "expect": "900"}, "UNREACHABLE",
                   "rollout sql: WITH...DELETE cannot change the file -> UNREACHABLE")
@@ -590,7 +592,7 @@ def test_verify_command_that_cannot_run_is_a_finding():
     """
     with tempfile.TemporaryDirectory() as tmp:
         c = cfg(tmp, {"rollout": {"fix": "x", "targets": [
-            {"name": "gone", "verify": ["/nonexistent/definitely-not-a-binary"], "expect": "ok"}]}})
+            {"name": "gone", "verify": [os.path.join(tmp, "not-created-binary")], "expect": "ok"}]}})
         rc, out = cli(["rollout", "--config", c])
         ck("rollout verify: command that cannot run -> UNREACHABLE, FOUND(1), not CRASHED(4)",
            rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
