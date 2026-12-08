@@ -70,6 +70,23 @@ _BAD = (MISSING, UNREACHABLE, WEAK)
 
 _SQL_GRACE = 1.0  # seconds a "sql" reader process gets to start, on top of timeout_s
 
+_DETAIL_LIMIT = 200  # bytes of a read-back value shown in a message
+
+
+def _detail(value, limit=_DETAIL_LIMIT):
+    """Bound a read-back value for a message.
+
+    The full text still drives the comparison. Only the copy that reaches a
+    report is shortened, because a report becomes an alert command argument and
+    a huge value in the database would otherwise exceed the OS argument limit
+    and stop delivery of every finding.
+    """
+    text = value if isinstance(value, str) else str(value)
+    if len(text) <= limit:
+        return text
+    return "%s... (%d bytes)" % (text[:limit], len(text))
+
+
 # Runs in the child process: reads job JSON on stdin, prints {"row": [first column as text]},
 # {"row": null} or {"error": "..."}.
 _SQL_CHILD = r"""
@@ -207,9 +224,9 @@ def _check_sql(spec, out, timeout, root=None):
     got = str(row[0])
     if got != str(expect):
         out["state"] = MISSING
-        out["detail"] = "read %r, expected %r" % (got, str(expect))
+        out["detail"] = "read %r, expected %r" % (_detail(got), _detail(str(expect)))
         return out
-    out["detail"] = "read %r" % got
+    out["detail"] = "read %r" % _detail(got)
     return out
 
 

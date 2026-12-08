@@ -354,6 +354,25 @@ def test_rollout_sql():
         ck("rollout sql: only the first row is computed -> APPLIED", rc == 0 and "APPLIED" in out,
            "rc=%d" % rc)
 
+        # MUTANT 26: a huge value in the database must not stop delivery. The report
+        # becomes an alert command argument, so only a bounded copy may reach it while
+        # the comparison still sees the whole value.
+        con = sqlite3.connect(db2)
+        con.execute("INSERT INTO readings VALUES (?)", ("x" * 200000,))
+        con.commit()
+        con.close()
+        sentinel = os.path.join(tmp, "huge-delivered.txt")
+        huge = {"rollout": {"fix": "huge value", "targets": [
+                    {"name": "db", "sql": {"db": db2, "query": "SELECT v FROM readings WHERE rowid = 3",
+                                           "expect": "small"}}]},
+                "alert": {"command": [PY, "-c",
+                          "import sys;open(%r,'w').write(str(len(sys.stdin.read())))" % sentinel]}}
+        rc, out = cli(["rollout", "--config", cfg(tmp, huge)])
+        ck("rollout sql: huge value still delivers the finding",
+           rc == 1 and os.path.exists(sentinel), "rc=%d" % rc)
+        ck("rollout sql: huge value is bounded in the report",
+           "(200000 bytes)" in out, out.strip()[:120])
+
         # MUTANT 25: another process holds a lock. The wait must follow timeout_s, not
         # SQLite's own 5 s default.
         locker = sqlite3.connect(db2, isolation_level=None)
