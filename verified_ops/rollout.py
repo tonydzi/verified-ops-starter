@@ -278,7 +278,10 @@ def check_target(target, timeout=30, root=None):
             stderr=subprocess.STDOUT,
             timeout=float(target.get("timeout_s", timeout)),
         )
-    except subprocess.TimeoutExpired as exc:
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # The command could not be run or did not answer: a finding about the target,
+        # the same way the sql reader treats a timeout. Anything else here is the
+        # checker itself failing, so it propagates to contract.guard (exit 4).
         out["state"] = UNREACHABLE
         out["detail"] = "verify did not answer: %s" % _detail(exc)
         return out

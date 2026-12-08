@@ -581,6 +581,21 @@ def test_reader_parent_failure_is_a_crash():
             R.json.loads = saved
 
 
+def test_verify_command_that_cannot_run_is_a_finding():
+    """MUTANT: a verify command that does not exist is an unreachable target, not a crash.
+
+    The checker is fine; the target's command is not there. That is UNREACHABLE(1),
+    the same as a timeout -- if it were CRASHED(4) a typo in one target would hide
+    the findings of every other target behind a checker crash.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        c = cfg(tmp, {"rollout": {"fix": "x", "targets": [
+            {"name": "gone", "verify": ["/nonexistent/definitely-not-a-binary"], "expect": "ok"}]}})
+        rc, out = cli(["rollout", "--config", c])
+        ck("rollout verify: command that cannot run -> UNREACHABLE, FOUND(1), not CRASHED(4)",
+           rc == 1 and "UNREACHABLE" in out, "rc=%d" % rc)
+
+
 def test_wrap():
     with tempfile.TemporaryDirectory() as tmp:
         art = os.path.join(tmp, "out.json")
@@ -667,6 +682,7 @@ def main():
     test_rollout()
     test_rollout_sql()
     test_reader_parent_failure_is_a_crash()
+    test_verify_command_that_cannot_run_is_a_finding()
     test_wrap()
     test_contract()
     test_cli_crashes_loudly()
