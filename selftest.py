@@ -696,6 +696,33 @@ def test_drift():
         write(torn, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\n{"ts": 2, "res')
         ck("drift: a torn last line is dropped, the runs before it survive",
            len(drift.load(torn)) == 1)
+        # A retry cuts the fragment off before appending: the new measurement is
+        # kept, and the fragment never becomes damage on an interior line.
+        drift.record(torn, [{"name": "a", "state": "MISSING"}], now=now)
+        reloaded = drift.load(torn)
+        ck("drift: a retry after a torn write keeps the new run", len(reloaded) == 2,
+           repr(len(reloaded)))
+        retried = drift.analyse(torn, 24, 1, now=now)
+        ck("drift: the retried history is still readable",
+           retried["runs"] == 1 and retried["drifting"][0]["streak"] == 1, repr(retried))
+
+        # Two targets with one name cannot share a row: fail closed, do not merge.
+        same = os.path.join(tmp, "same.jsonl")
+        try:
+            drift.record(same, [{"name": "x", "state": "MISSING"},
+                                {"name": "x", "state": "APPLIED"}], now=now)
+            refused = False
+        except ValueError:
+            refused = True
+        ck("drift: two targets with one name are refused", refused)
+
+        # The reported state is the newest bad one, not the oldest in the streak.
+        flappy = os.path.join(tmp, "flappy.jsonl")
+        for i, state in enumerate(("WEAK", "MISSING", "UNREACHABLE")):
+            drift.record(flappy, [{"name": "f", "state": state}], now=now - (2 - i) * 3600)
+        newest = drift.analyse(flappy, 24, 3, now=now)["drifting"][0]
+        ck("drift: the newest bad state is reported, not the oldest",
+           newest["state"] == "UNREACHABLE", repr(newest))
 
         bad_target = {"name": "lagging", "verify": [PY, "-c", "print('x')"], "expect": "y"}
         good_target = {"name": "fine", "verify": [PY, "-c", "print('y')"], "expect": "y"}
@@ -718,6 +745,21 @@ def test_drift():
             good_target]}})
         rc_ok, _ = cli(["drift", "--config", recovered, "--history", runs, "--min-runs", "3"])
         ck("drift: one recovered run returns CLEAN(0)", rc_ok == 0, "rc=%d" % rc_ok)
+
+        # --json must be one document: two adjacent objects are not parseable.
+        clean_cfg = cfg(tmp, {"rollout": {"fix": "f", "targets": [good_target]}})
+        rc_json, out_json = cli(["drift", "--config", clean_cfg,
+                                 "--history", os.path.join(tmp, "j.jsonl"),
+                                 "--json", "--min-runs", "3"])
+        try:
+            document = json.loads(out_json)
+            parsed = True
+        except ValueError:
+            document = None
+            parsed = False
+        ck("drift: --json prints one parseable document",
+           rc_json == 0 and parsed and document["analysis"]["runs"] == 1,
+           "rc=%d parsed=%s" % (rc_json, parsed))
 
         rc_bad, _ = cli(["drift", "--config", c, "--history", broken, "--min-runs", "3"])
         ck("drift: a corrupt history exits CRASHED(4), never 0", rc_bad == 4, "rc=%d" % rc_bad)

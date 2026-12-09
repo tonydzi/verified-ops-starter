@@ -40,20 +40,56 @@ def _entry(ts, results):
                          "state": str(r.get("state") or "?")} for r in results]}
 
 
+def _cut_torn_tail(fh):
+    """Remove a final line with no newline, keeping every whole line before it.
+
+    A torn tail is a write that never finished. Leaving it in place would make
+    the next append part of that line (so the new measurement is lost) and turn
+    the fragment into damage on an interior line (so every later run exits 4).
+    """
+    fh.seek(0, os.SEEK_END)
+    size = fh.tell()
+    if size == 0:
+        return
+    fh.seek(-1, os.SEEK_END)
+    if fh.read(1) == b"\n":
+        return
+    pos = size
+    while pos > 0:
+        step = min(4096, pos)
+        pos -= step
+        fh.seek(pos)
+        found = fh.read(step).rfind(b"\n")
+        if found >= 0:
+            fh.truncate(pos + found + 1)
+            return
+    fh.truncate(0)
+
+
 def record(history_path, results, now=None):
     """Append one run to `history_path` and return the entry that was written.
 
-    One `write()` of one short line, so concurrent runs append whole lines and
-    never a mix. A missing parent directory is created: a first cron run should
-    not need a setup step.
+    One `write()` of one short line on an append handle, so concurrent runs
+    append whole lines and never a mix. A torn final line is cut off first, so
+    recovery neither loses the current measurement nor corrupts the line after
+    it. A missing parent directory is created: a first cron run needs no setup.
+
+    Duplicate target names raise ValueError: one row per name is what makes the
+    history readable, and a same-name pair would let one target's result erase
+    the other's.
     """
     ts = time.time() if now is None else float(now)
     entry = _entry(ts, results)
+    names = [row["name"] for row in entry["results"]]
+    if len(names) != len(set(names)):
+        raise ValueError("two targets share a name; drift needs one row per target")
     line = json.dumps(entry, sort_keys=True) + "\n"
     directory = os.path.dirname(os.path.abspath(history_path))
     os.makedirs(directory, exist_ok=True)
-    with open(history_path, "a", encoding="utf-8") as fh:
-        fh.write(line)
+    fd = os.open(history_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    with os.fdopen(fd, "r+b") as fh:
+        _cut_torn_tail(fh)
+        fh.write(line.encode("utf-8"))
         fh.flush()
         os.fsync(fh.fileno())
     return entry
@@ -89,9 +125,13 @@ def load(history_path):
                 or not isinstance(entry.get("ts"), (int, float))
                 or not isinstance(entry.get("results"), list)):
             raise CorruptHistory("line %d is not a run entry" % number)
+        seen = set()
         for row in entry["results"]:
             if not isinstance(row, dict) or "name" not in row or "state" not in row:
                 raise CorruptHistory("line %d has a malformed result" % number)
+            if row["name"] in seen:
+                raise CorruptHistory("line %d names %r twice" % (number, row["name"]))
+            seen.add(row["name"])
         runs.append(entry)
     return runs
 
@@ -128,8 +168,9 @@ def analyse(history_path, window_h=WINDOW_H, min_runs=MIN_RUNS, now=None):
             state = states.get(name)
             if state is None or state not in _BAD:
                 break
+            if streak == 0:
+                last_state = state  # the newest bad state, not the oldest
             streak += 1
-            last_state = state
             since_ts = entry["ts"]
         if streak >= min_runs:
             drifting.append({"name": name, "streak": streak, "state": last_state,
@@ -161,7 +202,8 @@ def run(config, history_path, window_h=WINDOW_H, min_runs=MIN_RUNS,
 
     Exit codes: 0 nothing drifting, 1 drift found and delivered, 3 found but
     not delivered (or `--dry-run`), 4 nothing was measured or the history could
-    not be read.
+    not be read. `--json` prints exactly one document, so a dashboard can parse
+    stdout once; alert text and warnings go to stderr.
     """
     out = out or sys.stdout
     spec = config.get("rollout") or {}
@@ -170,33 +212,40 @@ def run(config, history_path, window_h=WINDOW_H, min_runs=MIN_RUNS,
     results = [rollout.check_target(t, timeout, root) for t in spec.get("targets", [])]
     measured = [r for r in results if r["state"] != NOT_FOR_ME]
 
-    if as_json:
-        out.write(json.dumps({"results": results}, indent=2) + "\n")
-    else:
+    if not as_json:
         out.write("fix: %s\n" % fix)
         for r in results:
             out.write("%-12s %s -- %s\n" % (r["state"], r["name"], r["detail"]))
+
+    def emit(analysis=None, error=None):
+        if as_json:
+            out.write(json.dumps({"results": results, "analysis": analysis,
+                                  "error": error}, indent=2) + "\n")
+        elif error:
+            out.write(error + "\n")
+
     if not measured:
         # A run where every target opted out would otherwise add a row of
         # NOT_FOR_ME states to the history and dilute every real streak.
-        out.write("nothing was measured: %d target(s) declared, all opted out or none listed\n"
-                  % len(results))
+        emit(error="nothing was measured: %d target(s) declared, all opted out or none listed"
+             % len(results))
         return contract.CRASHED
 
     try:
         record(history_path, results, now=now)
         analysis = analyse(history_path, window_h, min_runs, now=now)
-    except CorruptHistory as exc:
-        sys.stderr.write("verified-ops drift: history is not readable (%s) -> exit %d\n"
+    except (CorruptHistory, ValueError) as exc:
+        sys.stderr.write("verified-ops drift: history is not usable (%s) -> exit %d\n"
                          % (exc, contract.CRASHED))
+        emit(error=str(exc))
         return contract.CRASHED
     if analysis["runs"] == 0:
-        out.write("no runs inside the window: history holds nothing to judge\n")
+        emit(analysis=analysis,
+             error="no runs inside the window: history holds nothing to judge")
         return contract.CRASHED
 
-    if as_json:
-        out.write(json.dumps(analysis, indent=2) + "\n")
-    else:
+    emit(analysis=analysis)
+    if not as_json:
         out.write("drift: %d run(s) in the last %gh, %d target(s), min %d run(s)\n"
                   % (analysis["runs"], window_h, analysis["targets"], min_runs))
         for item in analysis["drifting"]:
@@ -208,7 +257,8 @@ def run(config, history_path, window_h=WINDOW_H, min_runs=MIN_RUNS,
     text = report(fix, analysis)
     if dry_run:
         # UNDELIVERED, not FOUND: 1 means "announced", and --dry-run announces nothing.
-        out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
+        if not as_json:
+            out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
         return contract.UNDELIVERED
     out.flush()
     ok, how = Alerter(config.get("alert")).deliver(text)
