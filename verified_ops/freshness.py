@@ -35,7 +35,7 @@ import time
 
 from . import contract
 from .alert import Alerter
-from .report import write_report
+from .report import try_write_report
 
 FRESH = "FRESH"
 STALE = "STALE"
@@ -172,29 +172,29 @@ def run(config, root=".", dry_run=False, as_json=False, out=None, report_path=No
         # where every row is only_if_exists and nothing exists, would otherwise report the
         # cheerful 0 that this whole kit exists to stop.
         if report_path:
-            write_report(report_path, title, results, contract.CRASHED)
+            try_write_report(report_path, title, results, contract.CRASHED)
         sys.stderr.write("verified-ops freshness: nothing was measured (%d artifact(s) declared, "
                          "%d skipped) -> exit %d\n" % (len(results), len(results), contract.CRASHED))
         return contract.CRASHED
     if not bad:
         if report_path:
-            write_report(report_path, title, results, contract.CLEAN)
+            try_write_report(report_path, title, results, contract.CLEAN)
         return contract.CLEAN
     text = report(results)
     if dry_run:
         # UNDELIVERED, not FOUND: 1 means "announced", and --dry-run announces nothing.
         if report_path:
-            write_report(report_path, title, results, contract.UNDELIVERED)
+            try_write_report(report_path, title, results, contract.UNDELIVERED)
         out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
         return contract.UNDELIVERED
     if report_path:
         # Written before delivery; rewritten with UNDELIVERED if the rail fails.
-        write_report(report_path, title, results, contract.FOUND)
+        try_write_report(report_path, title, results, contract.FOUND)
     out.flush()  # keep stdout and the stderr alert in the order a human reads them
     ok, how = Alerter(config.get("alert")).deliver(text)
     if not ok:
         if report_path:
-            write_report(report_path, title, results, contract.UNDELIVERED)
+            try_write_report(report_path, title, results, contract.UNDELIVERED)
         return contract.UNDELIVERED
     out.write("alert delivered via %s\n" % how)
     return contract.FOUND

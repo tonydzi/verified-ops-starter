@@ -690,6 +690,52 @@ def test_report():
         ck("report: stale page names the contract outcome",
            "UNDELIVERED" in open(os.path.join(tmp, "stale.html"), encoding="utf-8").read())
 
+        sentinel = os.path.join(tmp, "sent.txt")
+        good = [PY, "-c", "import sys;open(%r,'w').write('sent')" % sentinel]
+        find_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                             "alert": {"command": good}})
+        found_page = os.path.join(tmp, "found.html")
+        rc_found, _ = cli(["freshness", "--config", find_cfg, "--report", found_page])
+        ck("report: delivered finding writes FOUND and keeps rc 1",
+           rc_found == 1 and os.path.exists(sentinel)
+           and "FOUND" in open(found_page, encoding="utf-8").read(), "rc=%d" % rc_found)
+
+        bad = [PY, "-c", "import sys;sys.exit(7)"]
+        fail_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                             "alert": {"command": bad}})
+        fail_page = os.path.join(tmp, "failed.html")
+        rc_fail, _ = cli(["freshness", "--config", fail_cfg, "--report", fail_page])
+        ck("report: failed delivery rewrites UNDELIVERED and keeps rc 3",
+           rc_fail == 3 and "UNDELIVERED" in open(fail_page, encoding="utf-8").read(),
+           "rc=%d" % rc_fail)
+
+        find_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                             "alert": {"command": good}})
+        blocker = os.path.join(tmp, "blocker")
+        write(blocker, "not a directory\n")
+        blocked = os.path.join(blocker, "r.html")
+        rc_blocked, out = cli(["freshness", "--config", find_cfg, "--report", blocked])
+        ck("report: an unwritable path cannot change the verdict",
+           rc_blocked == 1 and "could not write report" in out, "rc=%d" % rc_blocked)
+
+        fresh_cfg = cfg(tmp, {"artifacts": [{"name": "fresh", "path": "fresh.json", "max_age_h": 26}]})
+        write(os.path.join(tmp, "fresh.json"), "ok\n")
+        rc_blocked_clean, out = cli(["freshness", "--config", fresh_cfg, "--report", blocked])
+        ck("report: unwritable path on a clean run still exits 0",
+           rc_blocked_clean == 0 and "could not write report" in out, "rc=%d" % rc_blocked_clean)
+
+        if os.name == "posix":
+            ck("report: file is readable by group and other",
+               (os.stat(found_page).st_mode & 0o777) == 0o644)
+
+        roll_cfg = cfg(tmp, {"rollout": {"fix": "t & t", "targets": [
+            {"name": "t", "verify": [PY, "-c", "print('x')"], "expect": "y"}]}})
+        roll_page = os.path.join(tmp, "roll.html")
+        rc_roll, _ = cli(["rollout", "--config", roll_cfg, "--report", roll_page])
+        ck("report: rollout writes the fix as the title",
+           rc_roll == 1 and "t &amp; t" in open(roll_page, encoding="utf-8").read(),
+           "rc=%d" % rc_roll)
+
 
 def test_cli_crashes_loudly():
     """MUTANT 11: break the checker itself. A dead checker must not look like a finding."""

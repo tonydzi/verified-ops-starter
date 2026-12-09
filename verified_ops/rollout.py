@@ -58,7 +58,7 @@ import sys
 
 from . import contract
 from .alert import Alerter
-from .report import write_report
+from .report import try_write_report
 
 APPLIED = "APPLIED"
 MISSING = "MISSING"
@@ -347,29 +347,29 @@ def run(config, dry_run=False, as_json=False, out=None, root=None, report_path=N
 
     if not measured:
         if report_path:
-            write_report(report_path, fix, results, contract.CRASHED)
+            try_write_report(report_path, fix, results, contract.CRASHED)
         out.write("nothing was proven: %d target(s) declared, all opted out or none listed\n"
                   % len(results))
         out.flush()
         return contract.CRASHED
     if not bad:
         if report_path:
-            write_report(report_path, fix, results, contract.CLEAN)
+            try_write_report(report_path, fix, results, contract.CLEAN)
         return contract.CLEAN
     text = report(fix, results)
     if dry_run:
         if report_path:
-            write_report(report_path, fix, results, contract.UNDELIVERED)
+            try_write_report(report_path, fix, results, contract.UNDELIVERED)
         out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
         return contract.UNDELIVERED
     if report_path:
         # Written before delivery; rewritten with UNDELIVERED if the rail fails.
-        write_report(report_path, fix, results, contract.FOUND)
+        try_write_report(report_path, fix, results, contract.FOUND)
     out.flush()
     ok, how = Alerter(config.get("alert")).deliver(text)
     if not ok:
         if report_path:
-            write_report(report_path, fix, results, contract.UNDELIVERED)
+            try_write_report(report_path, fix, results, contract.UNDELIVERED)
         return contract.UNDELIVERED
     out.write("alert delivered via %s\n" % how)
     return contract.FOUND
