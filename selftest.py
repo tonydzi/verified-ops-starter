@@ -633,6 +633,92 @@ def test_wrap():
 
 
 # ---------------------------------------------------------------- contract ---
+def test_rollout_http():
+    """MUTANT 14: a status check that always passes makes a 500 look healthy."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok":
+                body, code = b'{"ttl": 900}\n', 200
+            elif self.path == "/wrong":
+                body, code = b'{"ttl": 100}\n', 200
+            elif self.path == "/error":
+                body, code = b'{"ttl": 900}\n', 500
+            elif self.path == "/slow":
+                time.sleep(5)
+                body, code = b'{"ttl": 900}\n', 200
+            else:
+                body, code = b"", 404
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+
+    # A port nothing listens on, for the connection-error case.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            def http_cfg(block):
+                return cfg(tmp, {"rollout": {"fix": "f", "targets": [
+                    {"name": "health", "http": block}]}})
+
+            rc_ok, out_ok = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/ok", "expect": '"ttl": 900'})])
+            ck("rollout http: 200 with the fact is APPLIED and CLEAN(0)",
+               rc_ok == 0 and "APPLIED" in out_ok, "rc=%d" % rc_ok)
+
+            rc_body, out_body = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/wrong", "expect": '"ttl": 900'})])
+            ck("rollout http: 200 without the fact is MISSING(1)",
+               rc_body == 1 and "MISSING" in out_body, "rc=%d" % rc_body)
+
+            rc_500, out_500 = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/error", "expect": '"ttl": 900'})])
+            ck("rollout http: a 500 is MISSING(1), not a pass",
+               rc_500 == 1 and "MISSING" in out_500, "rc=%d" % rc_500)
+
+            rc_dead, out_dead = cli(["rollout", "--config", http_cfg(
+                {"url": "http://127.0.0.1:%d/health" % dead_port, "expect": "x"})])
+            ck("rollout http: a closed port is UNREACHABLE(1)",
+               rc_dead == 1 and "UNREACHABLE" in out_dead, "rc=%d" % rc_dead)
+
+            rc_weak, out_weak = cli(["rollout", "--config", http_cfg({"url": base + "/ok"})])
+            ck("rollout http: no expect is WEAK(1)",
+               rc_weak == 1 and "WEAK" in out_weak, "rc=%d" % rc_weak)
+
+            rc_rx, out_rx = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/ok", "expect_regex": r'"ttl":\s*9\d\d'})])
+            ck("rollout http: expect_regex reads the body",
+               rc_rx == 0 and "APPLIED" in out_rx, "rc=%d" % rc_rx)
+
+            started = time.monotonic()
+            rc_slow, out_slow = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/slow", "expect": '"ttl": 900', "timeout_s": 1})])
+            took = time.monotonic() - started
+            ck("rollout http: a hung server is UNREACHABLE and the timeout ends the wait",
+               rc_slow == 1 and "UNREACHABLE" in out_slow and took < 10,
+               "rc=%d took=%.1fs" % (rc_slow, took))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_contract():
     prog = (
         "import sys; sys.path.insert(0, %r); from verified_ops import contract, guard\n" % HERE
@@ -683,6 +769,7 @@ def main():
     test_alert_rail()
     test_rollout()
     test_rollout_sql()
+    test_rollout_http()
     test_reader_parent_failure_is_a_crash()
     test_verify_command_that_cannot_run_is_a_finding()
     test_wrap()
