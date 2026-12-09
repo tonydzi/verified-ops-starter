@@ -13,6 +13,7 @@ config or the check is escaped with `html.escape`.
 
 import html
 import os
+import sys
 import tempfile
 import time
 
@@ -95,6 +96,7 @@ def write_report(path, title, results, exit_code=None):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        os.chmod(path, 0o644)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -102,3 +104,21 @@ def write_report(path, title, results, exit_code=None):
             pass
         raise
     return path
+
+
+def try_write_report(path, title, results, exit_code=None, stream=None):
+    """Write the report, but never let a report problem change the verdict.
+
+    A report is evidence, not the check. If the path is unwritable the run still
+    delivers its alert and returns exactly the code it would have returned
+    without `--report`; the warning goes to stderr.
+    """
+    if not path:
+        return False
+    out = stream or sys.stderr
+    try:
+        write_report(path, title, results, exit_code)
+    except OSError as exc:
+        out.write("verified-ops: could not write report %s: %s\n" % (path, exc))
+        return False
+    return True
