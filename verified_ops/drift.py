@@ -8,10 +8,17 @@ most recent runs inside the window came back bad -- the same set `rollout`
 calls bad (`MISSING`, `UNREACHABLE`, `WEAK`).
 
 The history is one JSONL file, appended with a single `write()` on a handle
-opened with `O_APPEND`, so two cron runs cannot interleave half a line. A torn
-*last* line (the process died mid-write) is dropped; damage anywhere else, or a
-file that cannot be read, raises `CorruptHistory` and the CLI exits 4. An
-unreadable history must never look like "no drift".
+opened with `O_APPEND`, so two cron runs cannot interleave half a line. Tail
+repair and the append are held under one exclusive file lock: `O_APPEND` does
+not protect the read/truncate/write sequence, and two overlapping runs could
+otherwise let one truncate the other's finished measurement. A torn *last* line
+(the process died mid-write) is dropped; damage anywhere else, or a file that
+cannot be read, raises `CorruptHistory` and the CLI exits 4. An unreadable
+history must never look like "no drift".
+
+Every recorded state must be one this kit declares (`APPLIED`, `MISSING`,
+`UNREACHABLE`, `WEAK`, `NOT_FOR_ME`). A `null` or unknown state is damage, not
+a non-bad run: it raises instead of quietly ending a streak.
 
 Exit codes come from `verified_ops/contract.py`, and every function takes `now`
 so tests need no clock.
@@ -22,12 +29,24 @@ import os
 import sys
 import time
 
+try:  # POSIX
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+try:  # Windows
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
 from . import contract, rollout
 from .alert import Alerter
 from .rollout import NOT_FOR_ME, _BAD
 
 WINDOW_H = 168  # default window: one week
 MIN_RUNS = 3    # default streak: three runs in a row
+
+# The states a rollout result can hold; anything else in the history is damage.
+_STATES = frozenset(_BAD + (rollout.APPLIED, NOT_FOR_ME))
 
 
 class CorruptHistory(RuntimeError):
@@ -38,6 +57,22 @@ def _entry(ts, results):
     return {"ts": ts,
             "results": [{"name": str(r.get("name") or "<unnamed>"),
                          "state": str(r.get("state") or "?")} for r in results]}
+
+
+def _lock_exclusive(fh):
+    """Hold one exclusive lock on the history for repair and append.
+
+    Released when the handle closes (or the process dies), so a crashed run
+    cannot leave the history locked. On Windows the lock covers one byte at
+    offset 0; that is enough to serialize the writers, and the offset is reset
+    afterwards.
+    """
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    elif msvcrt is not None:  # pragma: no cover - Windows
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+    fh.seek(0, os.SEEK_END)
 
 
 def _cut_torn_tail(fh):
@@ -88,6 +123,7 @@ def record(history_path, results, now=None):
     os.makedirs(directory, exist_ok=True)
     fd = os.open(history_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
     with os.fdopen(fd, "r+b") as fh:
+        _lock_exclusive(fh)
         _cut_torn_tail(fh)
         fh.write(line.encode("utf-8"))
         fh.flush()
@@ -129,6 +165,11 @@ def load(history_path):
         for row in entry["results"]:
             if not isinstance(row, dict) or "name" not in row or "state" not in row:
                 raise CorruptHistory("line %d has a malformed result" % number)
+            if not isinstance(row["state"], str) or row["state"] not in _STATES:
+                # A null or unknown state is damage. Reading it as "not bad"
+                # would let a corrupt record end a streak and clear a finding.
+                raise CorruptHistory("line %d has an invalid state %r"
+                                     % (number, row["state"]))
             if row["name"] in seen:
                 raise CorruptHistory("line %d names %r twice" % (number, row["name"]))
             seen.add(row["name"])

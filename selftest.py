@@ -692,6 +692,18 @@ def test_drift():
             raised = True
         ck("drift: a corrupt history raises instead of reading as no drift", raised)
 
+        # A state that is not one this kit declares is damage. Reading `null` or
+        # an unknown word as "not bad" would let a corrupt record end a streak.
+        for label, raw in (("null", "null"), ("non-declared", '"SOMETIMES"')):
+            damaged = os.path.join(tmp, "state-%s.jsonl" % label)
+            write(damaged, '{"ts": 1, "results": [{"name": "a", "state": %s}]}\n' % raw)
+            try:
+                drift.load(damaged)
+                rejected = False
+            except drift.CorruptHistory:
+                rejected = True
+            ck("drift: a %s state is damage, not a result" % label, rejected)
+
         torn = os.path.join(tmp, "torn.jsonl")
         write(torn, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\n{"ts": 2, "res')
         ck("drift: a torn last line is dropped, the runs before it survive",
@@ -705,6 +717,34 @@ def test_drift():
         retried = drift.analyse(torn, 24, 1, now=now)
         ck("drift: the retried history is still readable",
            retried["runs"] == 1 and retried["drifting"][0]["streak"] == 1, repr(retried))
+
+        # MUTANT: repair and append are not one operation without the lock, so a
+        # second writer can truncate a finished measurement. Here another process
+        # holds the lock; record() must wait for it before it cuts anything.
+        if sys.platform != "win32":
+            import fcntl
+            locked = os.path.join(tmp, "locked.jsonl")
+            write(locked, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\n')
+            held = os.path.join(tmp, "held.txt")
+            holder = [PY, "-c", (
+                "import fcntl, sys, time\n"
+                "fh = open(sys.argv[1], 'r+b')\n"
+                "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+                "open(sys.argv[2], 'w').write('held')\n"
+                "time.sleep(1.5)\n"), locked, held]
+            child = subprocess.Popen(holder)
+            deadline = time.time() + 5.0
+            while not os.path.exists(held) and time.time() < deadline:
+                time.sleep(0.01)
+            started = time.time()
+            drift.record(locked, [{"name": "b", "state": "MISSING"}], now=now)
+            waited = time.time() - started
+            child.wait()
+            ck("drift: repair and append wait for the history lock", waited >= 1.0,
+               "waited=%.2fs" % waited)
+            kept = drift.load(locked)
+            ck("drift: the overlapping runs keep both measurements", len(kept) == 2,
+               repr(len(kept)))
 
         # Two targets with one name cannot share a row: fail closed, do not merge.
         same = os.path.join(tmp, "same.jsonl")
@@ -781,6 +821,17 @@ def test_drift():
 
         rc_bad, _ = cli(["drift", "--config", c, "--history", broken, "--min-runs", "3"])
         ck("drift: a corrupt history exits CRASHED(4), never 0", rc_bad == 4, "rc=%d" % rc_bad)
+
+        # Three bad runs, one record with `state: null`, another bad run: the
+        # null must not read as a good run that resets the streak to zero.
+        damaged_runs = os.path.join(tmp, "damaged-runs.jsonl")
+        line = '{"ts": %d, "results": [{"name": "lagging", "state": "MISSING"}]}\n'
+        write(damaged_runs, line % 1 + line % 2 + line % 3
+              + '{"ts": 4, "results": [{"name": "lagging", "state": null}]}\n'
+              + line % 5)
+        rc_state, _ = cli(["drift", "--config", c, "--history", damaged_runs, "--min-runs", "3"])
+        ck("drift: an invalid state in history exits CRASHED(4), never 0",
+           rc_state == 4, "rc=%d" % rc_state)
 
         opted_out = cfg(tmp, {"rollout": {"fix": "f", "targets": [
             {"name": "cloud", "not_for_me": "reads the value from the environment"}]}})
