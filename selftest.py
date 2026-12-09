@@ -639,6 +639,8 @@ def test_rollout_http():
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    from verified_ops.rollout import _BODY_CAP
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/ok":
@@ -650,6 +652,25 @@ def test_rollout_http():
             elif self.path == "/slow":
                 time.sleep(5)
                 body, code = b'{"ttl": 900}\n', 200
+            elif self.path == "/trickle":
+                self.send_response(200)
+                self.send_header("Content-Length", "2000")
+                self.end_headers()
+                for _ in range(20):
+                    self.wfile.write(b"x" * 16)
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                return
+            elif self.path == "/partial":
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"short")
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            elif self.path == "/big":
+                body, code = b"x" * (_BODY_CAP - 8) + b" ttl=9000", 200
             else:
                 body, code = b"", 404
             self.send_response(code)
@@ -713,6 +734,29 @@ def test_rollout_http():
             ck("rollout http: a hung server is UNREACHABLE and the timeout ends the wait",
                rc_slow == 1 and "UNREACHABLE" in out_slow and took < 10,
                "rc=%d took=%.1fs" % (rc_slow, took))
+
+            # The socket timeout covers one read, so a trickling server needs a
+            # wall-clock deadline or the run never ends.
+            started = time.monotonic()
+            rc_trickle, out_trickle = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/trickle", "expect": "x", "timeout_s": 0.25})])
+            took = time.monotonic() - started
+            ck("rollout http: a trickling server is UNREACHABLE inside timeout_s",
+               rc_trickle == 1 and "UNREACHABLE" in out_trickle and took < 3,
+               "rc=%d took=%.1fs" % (rc_trickle, took))
+
+            # A proxy that cuts a body short must be a finding, not a crash.
+            rc_part, out_part = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/partial", "expect": "short"})])
+            ck("rollout http: an incomplete body is UNREACHABLE(1), not a crash",
+               rc_part == 1 and "UNREACHABLE" in out_part, "rc=%d" % rc_part)
+
+            # A regex must not match the artificial end of a capped body.
+            rc_big, out_big = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/big", "expect_regex": r"\bttl=900\b"})])
+            ck("rollout http: a truncated body cannot prove a regex match",
+               rc_big == 1 and "MISSING" in out_big and "cut at" in out_big,
+               "rc=%d" % rc_big)
     finally:
         server.shutdown()
         server.server_close()

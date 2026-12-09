@@ -246,7 +246,7 @@ block without `expect` comes back `WEAK` like a bare command does. A connection 
 
 ```jsonc
 {"name": "health endpoint",
- "http": {"url": "https://app.example.com/health", "expect_status": 200,
+ "http": {"url": "<url of the health endpoint>", "expect_status": 200,
           "expect": "\"ttl\": 900", "timeout_s": 10}}
 ```
 
