@@ -15,6 +15,7 @@ scheduler will see, not what the library returns in-process.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -805,9 +806,29 @@ def test_report():
             body = fh.read()
         ck("report: written atomically and readable", "<!doctype html>" in body and "CRASHED" in body)
         ck("report: no temp file left behind", os.listdir(tmp) == ["report.html"])
+        # The documented destination is inspected structurally: an absolute path
+        # in an example would make the report land somewhere this repo forbids.
         with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
             readme = fh.read()
-        ck("docs: the --report example uses a relative path", "/tmp/" not in readme)
+        documented = [tok.strip("`'\"") for tok in re.findall(r"--report\s+([^\s`]+)", readme)]
+        ck("docs: every --report example uses a relative path",
+           bool(documented) and not any(os.path.isabs(path) for path in documented),
+           repr(documented))
+
+        # MUTANT: a filename with a byte that is not UTF-8 decodes to a surrogate
+        # escape. A strict write raises UnicodeEncodeError, which is not an
+        # OSError, so --report would turn a normal run into exit 4.
+        weird = os.path.join(tmp, "weird.html")
+        try:
+            report_module.write_report(weird, "t", [{"name": "f", "state": "STALE",
+                                                     "detail": "name \udcff"}],
+                                       contract.UNDELIVERED)
+            with open(weird, encoding="utf-8") as fh:
+                weird_body = fh.read()
+            ck("report: a surrogate-escaped value cannot break the write",
+               "udcff" in weird_body)
+        except UnicodeEncodeError as exc:
+            ck("report: a surrogate-escaped value cannot break the write", False, str(exc))
 
         art = write(os.path.join(tmp, "export.json"), "payload\n")
         c = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 26}]})
