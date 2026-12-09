@@ -76,6 +76,7 @@ with *evidence*:
 | `freshness` | is the job's real **output** young enough? | exit 0 while the artifact rots | `verified_ops/freshness.py` |
 | `wrap` | did this run actually **change** anything? | exit 0 with no work done | `verified_ops/wrap.py` |
 | `rollout` | is the fix **on every box**, read back as a fact? | "rolled out" that never landed | `verified_ops/rollout.py` |
+| `drift` | has a target been unproven for several runs in a row? | the box that has been quietly failing since last week | `verified_ops/drift.py` |
 
 Everything speaks one [exit-code contract](#exit-code-contract), implemented once in
 `verified_ops/contract.py`, in which a dead checker cannot look like a clean result.
@@ -237,6 +238,18 @@ first row** is compared, as exact text, with `expect`. A different value, no row
 without `expect`, or whose query does not start with `SELECT` or `WITH`, is `WEAK` (`mode=ro`
 alone would still let `VACUUM INTO` write a copy of the database). `sqlite3` is imported only when such a target exists
 (`verified_ops/rollout.py`). A relative `db` resolves against the config file's directory, so cron and a shell give the same answer; a reader that cannot be started at all (for example out of file descriptors) is the checker failing and exits `4`.
+
+`drift` runs the same `rollout` targets, appends one JSON line per run to a JSONL history
+(`--history runs.jsonl`) and reports a target whose most recent runs inside `--window-h`
+(default 168) were all bad for at least `--min-runs` runs (default 3). Bad is the same set
+`rollout` uses: `MISSING`, `UNREACHABLE` and `WEAK`. A run where every target opted out is not
+recorded and exits `4`, so it cannot dilute a streak. A torn last line of the history is dropped
+(the process died mid-write); any other damage exits `4` instead of reading as "no drift".
+It is stdlib only and needs no server:
+
+```bash
+python3 -m verified_ops drift --config verified-ops.json --history state/rollout.jsonl
+```
 
 `wrap` takes `--timeout-s N`: a job that hangs is killed and announced (`verified_ops/wrap.py`),
 because "still running" is the quietest failure a scheduler can show you.

@@ -2,6 +2,7 @@
 
     verified-ops freshness --config verified-ops.json [--dry-run] [--json]
     verified-ops rollout   --config verified-ops.json [--dry-run] [--json]
+    verified-ops drift     --config verified-ops.json --history runs.jsonl [--dry-run] [--json]
     verified-ops wrap      --artifact out/x.json -- python tools/job.py
     verified-ops codes
 """
@@ -11,7 +12,7 @@ import json
 import os
 import sys
 
-from . import contract, freshness, rollout, wrap
+from . import contract, drift, freshness, rollout, wrap
 
 
 def _load(path):
@@ -29,6 +30,13 @@ def _cmd_rollout(args):
     cfg = _load(args.config)
     root = os.path.dirname(os.path.abspath(args.config))
     return rollout.run(cfg, dry_run=args.dry_run, as_json=args.json, root=root)
+
+
+def _cmd_drift(args):
+    cfg = _load(args.config)
+    root = os.path.dirname(os.path.abspath(args.config))
+    return drift.run(cfg, args.history, window_h=args.window_h, min_runs=args.min_runs,
+                     dry_run=args.dry_run, as_json=args.json, root=root)
 
 
 def _cmd_wrap(args):
@@ -68,6 +76,18 @@ def build_parser():
     r.add_argument("--dry-run", action="store_true")
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=_cmd_rollout)
+
+    d = sub.add_parser("drift", help="report targets that stayed unproven across runs")
+    d.add_argument("--config", default="verified-ops.json")
+    d.add_argument("--history", required=True,
+                   help="JSONL file with one recorded run per line")
+    d.add_argument("--window-h", type=float, default=drift.WINDOW_H,
+                   help="only look this far back (default: %d hours)" % drift.WINDOW_H)
+    d.add_argument("--min-runs", type=int, default=drift.MIN_RUNS,
+                   help="consecutive bad runs that count as drift (default: %d)" % drift.MIN_RUNS)
+    d.add_argument("--dry-run", action="store_true")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(func=_cmd_drift)
 
     w = sub.add_parser("wrap", help="run a job and catch 'exit 0 with no work done'")
     w.add_argument("--artifact", required=True, help="the file the job must rewrite")

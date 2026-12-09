@@ -652,6 +652,81 @@ def test_contract():
         ck("contract: " + label, p.returncode == want, "rc=%d want=%d" % (p.returncode, want))
 
 
+def test_drift():
+    """MUTANT 13: drop the window or the streak, and last week's lag reads clean."""
+    from verified_ops import drift
+
+    now = 1_700_000_000
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = os.path.join(tmp, "history.jsonl")
+
+        def at(ts, states):
+            drift.record(hist, [{"name": k, "state": v, "detail": ""}
+                                for k, v in states.items()], now=ts)
+
+        for i in range(3):
+            at(now - (3 - i) * 3600, {"lagging": "MISSING", "fine": "APPLIED"})
+        found = drift.analyse(hist, 24, 3, now=now)
+        ck("drift: three bad runs in a row are drifting",
+           [d["name"] for d in found["drifting"]] == ["lagging"], repr(found["drifting"]))
+        ck("drift: the streak and the last state are reported",
+           found["drifting"][0]["streak"] == 3 and found["drifting"][0]["state"] == "MISSING")
+
+        # MUTANT: an analysis that ignores the window still sees three bad runs here.
+        narrow = drift.analyse(hist, 1, 3, now=now)
+        ck("drift: runs outside the window are not counted", narrow["drifting"] == [],
+           repr(narrow["drifting"]))
+
+        # One good run ends the streak: a target that failed once and recovered is clean.
+        at(now, {"lagging": "APPLIED", "fine": "APPLIED"})
+        ck("drift: a good run ends the streak",
+           drift.analyse(hist, 24, 3, now=now)["drifting"] == [])
+
+        # Damage in the middle is a crash, not a clean run.
+        broken = os.path.join(tmp, "broken.jsonl")
+        write(broken, '{"ts": 1, "results": []}\nnot json\n{"ts": 2, "results": []}\n')
+        try:
+            drift.load(broken)
+            raised = False
+        except drift.CorruptHistory:
+            raised = True
+        ck("drift: a corrupt history raises instead of reading as no drift", raised)
+
+        torn = os.path.join(tmp, "torn.jsonl")
+        write(torn, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\n{"ts": 2, "res')
+        ck("drift: a torn last line is dropped, the runs before it survive",
+           len(drift.load(torn)) == 1)
+
+        bad_target = {"name": "lagging", "verify": [PY, "-c", "print('x')"], "expect": "y"}
+        good_target = {"name": "fine", "verify": [PY, "-c", "print('y')"], "expect": "y"}
+        c = cfg(tmp, {"rollout": {"fix": "f", "targets": [bad_target, good_target]}})
+        runs = os.path.join(tmp, "cli-history.jsonl")
+        rcs = [cli(["drift", "--config", c, "--history", runs, "--min-runs", "3"])[0]
+               for _ in range(3)]
+        ck("drift: two bad runs are not a finding, the third is", rcs == [0, 0, 1],
+           "rcs=%r" % (rcs,))
+        rc_more, out_more = cli(["drift", "--config", c, "--history", runs, "--min-runs", "3"])
+        ck("drift: the delivered alert names the lagging target",
+           rc_more == 1 and "lagging" in out_more, "rc=%d" % rc_more)
+        rc_dry, out_dry = cli(["drift", "--config", c, "--history", runs, "--min-runs", "3",
+                               "--dry-run"])
+        ck("drift: --dry-run reports the finding as UNDELIVERED(3), never 1",
+           rc_dry == 3 and "lagging" in out_dry, "rc=%d" % rc_dry)
+
+        recovered = cfg(tmp, {"rollout": {"fix": "f", "targets": [
+            {"name": "lagging", "verify": [PY, "-c", "print('y')"], "expect": "y"},
+            good_target]}})
+        rc_ok, _ = cli(["drift", "--config", recovered, "--history", runs, "--min-runs", "3"])
+        ck("drift: one recovered run returns CLEAN(0)", rc_ok == 0, "rc=%d" % rc_ok)
+
+        rc_bad, _ = cli(["drift", "--config", c, "--history", broken, "--min-runs", "3"])
+        ck("drift: a corrupt history exits CRASHED(4), never 0", rc_bad == 4, "rc=%d" % rc_bad)
+
+        opted_out = cfg(tmp, {"rollout": {"fix": "f", "targets": [
+            {"name": "cloud", "not_for_me": "reads the value from the environment"}]}})
+        rc_none, _ = cli(["drift", "--config", opted_out, "--history", os.path.join(tmp, "h3.jsonl")])
+        ck("drift: a run with nothing measured exits CRASHED(4)", rc_none == 4, "rc=%d" % rc_none)
+
 def test_cli_crashes_loudly():
     """MUTANT 11: break the checker itself. A dead checker must not look like a finding."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -687,6 +762,7 @@ def main():
     test_verify_command_that_cannot_run_is_a_finding()
     test_wrap()
     test_contract()
+    test_drift()
     test_cli_crashes_loudly()
     test_examples_config_is_valid()
     print("\n%d checks, %d failed" % (TOTAL[0], len(FAILS)))
