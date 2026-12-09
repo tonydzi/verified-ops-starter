@@ -231,10 +231,18 @@ def run(config, history_path, window_h=WINDOW_H, min_runs=MIN_RUNS,
              % len(results))
         return contract.CRASHED
 
+    if window_h <= 0 or min_runs < 1:
+        emit(error="--window-h must be > 0 and --min-runs must be >= 1")
+        return contract.CRASHED
+
     try:
         record(history_path, results, now=now)
+    except ValueError as exc:  # duplicate effective names: refuse, never merge
+        emit(error=str(exc))
+        return contract.CRASHED
+    try:
         analysis = analyse(history_path, window_h, min_runs, now=now)
-    except (CorruptHistory, ValueError) as exc:
+    except CorruptHistory as exc:
         sys.stderr.write("verified-ops drift: history is not usable (%s) -> exit %d\n"
                          % (exc, contract.CRASHED))
         emit(error=str(exc))
@@ -264,5 +272,7 @@ def run(config, history_path, window_h=WINDOW_H, min_runs=MIN_RUNS,
     ok, how = Alerter(config.get("alert")).deliver(text)
     if not ok:
         return contract.UNDELIVERED
-    out.write("alert delivered via %s\n" % how)
+    if not as_json:
+        # stdout stays one JSON document on the finding path too.
+        out.write("alert delivered via %s\n" % how)
     return contract.FOUND

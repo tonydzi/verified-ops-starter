@@ -761,6 +761,24 @@ def test_drift():
            rc_json == 0 and parsed and document["analysis"]["runs"] == 1,
            "rc=%d parsed=%s" % (rc_json, parsed))
 
+        # The finding path used to append "alert delivered via console" to the
+        # document, which made stdout unparseable exactly when a dashboard cares.
+        finding_cfg = cfg(tmp, {"rollout": {"fix": "f", "targets": [bad_target]},
+                                "alert": {"command": [PY, "-c", "pass"]}})
+        rc_json_find, out_json_find = cli(["drift", "--config", finding_cfg,
+                                           "--history", os.path.join(tmp, "jf.jsonl"),
+                                           "--json", "--min-runs", "1"])
+        try:
+            found_doc = json.loads(out_json_find)
+            parsed_find = True
+        except ValueError:
+            found_doc = None
+            parsed_find = False
+        ck("drift: a finding with --json is still one parseable document",
+           rc_json_find == 1 and parsed_find
+           and found_doc["analysis"]["drifting"][0]["name"] == "lagging",
+           "rc=%d parsed=%s" % (rc_json_find, parsed_find))
+
         rc_bad, _ = cli(["drift", "--config", c, "--history", broken, "--min-runs", "3"])
         ck("drift: a corrupt history exits CRASHED(4), never 0", rc_bad == 4, "rc=%d" % rc_bad)
 
