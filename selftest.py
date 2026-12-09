@@ -805,6 +805,9 @@ def test_report():
             body = fh.read()
         ck("report: written atomically and readable", "<!doctype html>" in body and "CRASHED" in body)
         ck("report: no temp file left behind", os.listdir(tmp) == ["report.html"])
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            readme = fh.read()
+        ck("docs: the --report example uses a relative path", "/tmp/" not in readme)
 
         art = write(os.path.join(tmp, "export.json"), "payload\n")
         c = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 26}]})
@@ -838,6 +841,40 @@ def test_report():
         ck("report: failed delivery rewrites UNDELIVERED and keeps rc 3",
            rc_fail == 3 and "UNDELIVERED" in open(fail_page, encoding="utf-8").read(),
            "rc=%d" % rc_fail)
+
+        # Ordering: while the alert command runs, the page must not yet say FOUND.
+        # A run killed at this point leaves UNDELIVERED, which is the truth.
+        order_page = os.path.join(tmp, "order.html")
+        probe = os.path.join(tmp, "probe.txt")
+        probe_cmd = [PY, "-c",
+                     "b=open(%r,encoding='utf-8').read();"
+                     "open(%r,'w').write('FOUND' if 'FOUND' in b else 'UNDELIVERED')"
+                     % (order_page, probe)]
+        order_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                              "alert": {"command": probe_cmd}})
+        rc_order, _ = cli(["freshness", "--config", order_cfg, "--report", order_page])
+        seen = open(probe, encoding="utf-8").read()
+        ck("report: while the alert runs, the page says UNDELIVERED, not FOUND",
+           rc_order == 1 and seen == "UNDELIVERED", "rc=%d seen=%r" % (rc_order, seen))
+        final = open(order_page, encoding="utf-8").read()
+        ck("report: promoted to FOUND only after delivery succeeded",
+           "FOUND" in final and "UNDELIVERED" not in final)
+
+        order_roll = os.path.join(tmp, "order-roll.html")
+        probe2 = os.path.join(tmp, "probe2.txt")
+        probe_cmd2 = [PY, "-c",
+                      "b=open(%r,encoding='utf-8').read();"
+                      "open(%r,'w').write('FOUND' if 'FOUND' in b else 'UNDELIVERED')"
+                      % (order_roll, probe2)]
+        order_roll_cfg = cfg(tmp, {"rollout": {"fix": "f", "targets": [
+            {"name": "t", "verify": [PY, "-c", "print('x')"], "expect": "y"}]},
+            "alert": {"command": probe_cmd2}})
+        rc_order2, _ = cli(["rollout", "--config", order_roll_cfg, "--report", order_roll])
+        seen2 = open(probe2, encoding="utf-8").read()
+        ck("report: rollout also publishes FOUND only after delivery",
+           rc_order2 == 1 and seen2 == "UNDELIVERED"
+           and "FOUND" in open(order_roll, encoding="utf-8").read(),
+           "rc=%d seen=%r" % (rc_order2, seen2))
 
         find_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
                              "alert": {"command": good}})
