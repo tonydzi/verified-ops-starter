@@ -1,7 +1,7 @@
 """Command line for the kit. Zero dependencies, stdlib only.
 
-    verified-ops freshness --config verified-ops.json [--dry-run] [--json]
-    verified-ops rollout   --config verified-ops.json [--dry-run] [--json]
+    verified-ops freshness --config verified-ops.json [--dry-run] [--json] [--report OUT.html]
+    verified-ops rollout   --config verified-ops.json [--dry-run] [--json] [--report OUT.html]
     verified-ops wrap      --artifact out/x.json -- python tools/job.py
     verified-ops codes
 """
@@ -22,13 +22,15 @@ def _load(path):
 def _cmd_freshness(args):
     cfg = _load(args.config)
     root = args.root or os.path.dirname(os.path.abspath(args.config))
-    return freshness.run(cfg, root=root, dry_run=args.dry_run, as_json=args.json)
+    return freshness.run(cfg, root=root, dry_run=args.dry_run, as_json=args.json,
+                         report_path=args.report)
 
 
 def _cmd_rollout(args):
     cfg = _load(args.config)
     root = os.path.dirname(os.path.abspath(args.config))
-    return rollout.run(cfg, dry_run=args.dry_run, as_json=args.json, root=root)
+    return rollout.run(cfg, dry_run=args.dry_run, as_json=args.json, root=root,
+                       report_path=args.report)
 
 
 def _cmd_wrap(args):
@@ -61,12 +63,16 @@ def build_parser():
     f.add_argument("--root", default=None, help="resolve relative paths against this dir")
     f.add_argument("--dry-run", action="store_true", help="check, print, deliver nothing")
     f.add_argument("--json", action="store_true")
+    f.add_argument("--report", default=None,
+                   help="also write one self-contained HTML report to this path")
     f.set_defaults(func=_cmd_freshness)
 
     r = sub.add_parser("rollout", help="prove a fix is applied on every target")
     r.add_argument("--config", default="verified-ops.json")
     r.add_argument("--dry-run", action="store_true")
     r.add_argument("--json", action="store_true")
+    r.add_argument("--report", default=None,
+                   help="also write one self-contained HTML report to this path")
     r.set_defaults(func=_cmd_rollout)
 
     w = sub.add_parser("wrap", help="run a job and catch 'exit 0 with no work done'")
