@@ -325,7 +325,10 @@ def run(config, dry_run=False, as_json=False, out=None, root=None, report_path=N
     """Check every target in `config`. Returns an exit code from the contract.
 
     With `report_path`, the same results are written as one self-contained HTML
-    file before any alert is delivered, so the file exists even if delivery fails.
+    file before any alert is delivered -- first as UNDELIVERED, then promoted to
+    FOUND only after delivery returns success. A run killed while the alert is
+    still waiting therefore leaves a page that does not claim a delivery it never
+    finished.
     """
     import json
     import sys
@@ -363,13 +366,15 @@ def run(config, dry_run=False, as_json=False, out=None, root=None, report_path=N
         out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
         return contract.UNDELIVERED
     if report_path:
-        # Written before delivery; rewritten with UNDELIVERED if the rail fails.
-        try_write_report(report_path, fix, results, contract.FOUND)
+        # Provisional: only a completed delivery may be reported as FOUND. An
+        # interrupted run (SIGINT, power loss) leaves this truthful page behind.
+        try_write_report(report_path, fix, results, contract.UNDELIVERED)
     out.flush()
     ok, how = Alerter(config.get("alert")).deliver(text)
     if not ok:
-        if report_path:
-            try_write_report(report_path, fix, results, contract.UNDELIVERED)
         return contract.UNDELIVERED
+    if report_path:
+        # Promote only now: reaching this line means the alert was delivered.
+        try_write_report(report_path, fix, results, contract.FOUND)
     out.write("alert delivered via %s\n" % how)
     return contract.FOUND

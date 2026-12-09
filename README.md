@@ -99,10 +99,11 @@ This kit answers *did the work land?* and is designed to sit next to them, not r
 
 ## Quickstart
 
-Add `--report /tmp/run.html` to `freshness` or `rollout` to also write one self-contained HTML
+(5 minutes, nothing to install)
+
+Add `--report out/run.html` to `freshness` or `rollout` to also write one self-contained HTML
 file with a row per check; it uses inline CSS only, makes no network requests and does not change
 the exit code.
- (5 minutes, nothing to install)
 
 ```bash
 git clone https://github.com/tonydzi/verified-ops-starter
