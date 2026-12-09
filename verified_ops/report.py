@@ -37,6 +37,19 @@ code { font-size: .9em; }
 """
 
 
+def _text(value):
+    """Return `value` as text that strict UTF-8 can encode.
+
+    A directory on Linux can hold a name with a byte that is not valid UTF-8.
+    Python decodes it as a surrogate escape (U+DC80..U+DCFF), and the strict
+    UTF-8 write of the page then raises `UnicodeEncodeError` -- outside the
+    `OSError` handler, so `--report` could change the exit code. The escape is
+    made visible as `\\udcXX` text instead. The report stays evidence: it must
+    never turn a normal run into a crash.
+    """
+    return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _row_class(state):
     if state in _GREEN:
         return "ok"
@@ -49,14 +62,14 @@ def render_html(title, results, exit_code=None):
     """Return one HTML page for `results`; `exit_code` is shown by contract name."""
     rows = []
     for result in results:
-        state = str(result.get("state", "?"))
-        name = html.escape(str(result.get("name", "")))
-        detail = html.escape(str(result.get("detail") or ""))
+        state = _text(result.get("state", "?"))
+        name = html.escape(_text(result.get("name", "")))
+        detail = html.escape(_text(result.get("detail") or ""))
         cure = result.get("cure")
         rows.append(
             '<tr class="%s"><td>%s</td><td class="state">%s</td><td>%s</td><td><code>%s</code></td></tr>'
             % (_row_class(state), name, html.escape(state), detail,
-               html.escape(str(cure)) if cure else "")
+               html.escape(_text(cure)) if cure else "")
         )
     outcome = contract.name(exit_code) if exit_code is not None else "?"
     run_at = time.strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -79,7 +92,7 @@ def render_html(title, results, exit_code=None):
 </table>
 </body>
 </html>
-""" % (html.escape(str(title)), _CSS, html.escape(str(title)), html.escape(run_at),
+""" % (html.escape(_text(title)), _CSS, html.escape(_text(title)), html.escape(run_at),
        html.escape(outcome), exit_code if exit_code is not None else "?", len(results),
        "\n".join(rows) if rows else '<tr><td colspan="4">No results were recorded.</td></tr>')
 
@@ -91,7 +104,7 @@ def write_report(path, title, results, exit_code=None):
     body = render_html(title, results, exit_code)
     fd, tmp = tempfile.mkstemp(prefix=".report-", suffix=".html", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as fh:
             fh.write(body)
             fh.flush()
             os.fsync(fh.fileno())
