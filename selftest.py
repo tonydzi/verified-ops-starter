@@ -652,6 +652,45 @@ def test_contract():
         ck("contract: " + label, p.returncode == want, "rc=%d want=%d" % (p.returncode, want))
 
 
+def test_report():
+    """MUTANT 12: drop the escaping, or a value from the config becomes markup."""
+    from verified_ops import contract
+    from verified_ops import report as report_module
+
+    results = [
+        {"name": "<b>x</b>", "state": "STALE", "detail": "40.0h old & limit 26h", "cure": "run <job>"},
+        {"name": "ok", "state": "FRESH", "detail": "", "cure": None},
+    ]
+    page = report_module.render_html("t & t", results, contract.FOUND)
+    ck("report: values are escaped", "&lt;b&gt;x&lt;/b&gt;" in page and "<b>x</b>" not in page)
+    ck("report: contract name in the header", "FOUND" in page)
+    ck("report: one row per result", page.count("<tr") == 3)
+    ck("report: no JavaScript or external request",
+       "<script" not in page.lower() and "http://" not in page and "https://" not in page)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "report.html")
+        report_module.write_report(target, "title", results, contract.CRASHED)
+        with open(target, encoding="utf-8") as fh:
+            body = fh.read()
+        ck("report: written atomically and readable", "<!doctype html>" in body and "CRASHED" in body)
+        ck("report: no temp file left behind", os.listdir(tmp) == ["report.html"])
+
+        art = write(os.path.join(tmp, "export.json"), "payload\n")
+        c = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 26}]})
+        rc_plain, _ = cli(["freshness", "--config", c])
+        rc_report, out = cli(["freshness", "--config", c, "--report", os.path.join(tmp, "r.html")])
+        ck("report: exit code is unchanged by --report", rc_plain == rc_report, "rc=%d/%d" % (rc_plain, rc_report))
+        ck("report: clean run writes CLEAN", os.path.isfile(os.path.join(tmp, "r.html"))
+           and "CLEAN" in open(os.path.join(tmp, "r.html"), encoding="utf-8").read())
+
+        os.utime(art, (time.time() - 40 * 3600,) * 2)
+        rc_dry, _ = cli(["freshness", "--config", c, "--dry-run", "--report", os.path.join(tmp, "stale.html")])
+        ck("report: a stale run still exits UNDELIVERED(3)", rc_dry == contract.UNDELIVERED, "rc=%d" % rc_dry)
+        ck("report: stale page names the contract outcome",
+           "UNDELIVERED" in open(os.path.join(tmp, "stale.html"), encoding="utf-8").read())
+
+
 def test_cli_crashes_loudly():
     """MUTANT 11: break the checker itself. A dead checker must not look like a finding."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -687,6 +726,7 @@ def main():
     test_verify_command_that_cannot_run_is_a_finding()
     test_wrap()
     test_contract()
+    test_report()
     test_cli_crashes_loudly()
     test_examples_config_is_valid()
     print("\n%d checks, %d failed" % (TOTAL[0], len(FAILS)))

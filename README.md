@@ -97,7 +97,12 @@ Heartbeat monitoring (https://healthchecks.io, cronitor, dead-man switches) answ
 *did it fire?* — a genuinely different question, and worth having.
 This kit answers *did the work land?* and is designed to sit next to them, not replace them.
 
-## Quickstart (5 minutes, nothing to install)
+## Quickstart
+
+Add `--report /tmp/run.html` to `freshness` or `rollout` to also write one self-contained HTML
+file with a row per check; it uses inline CSS only, makes no network requests and does not change
+the exit code.
+ (5 minutes, nothing to install)
 
 ```bash
 git clone https://github.com/tonydzi/verified-ops-starter
