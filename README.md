@@ -238,6 +238,18 @@ without `expect`, or whose query does not start with `SELECT` or `WITH`, is `WEA
 alone would still let `VACUUM INTO` write a copy of the database). `sqlite3` is imported only when such a target exists
 (`verified_ops/rollout.py`). A relative `db` resolves against the config file's directory, so cron and a shell give the same answer; a reader that cannot be started at all (for example out of file descriptors) is the checker failing and exits `4`.
 
+A target with an `http` block (and no `verify`) is proven by reading a URL with `urllib`
+instead of running a command. The status must be `expect_status` (default 200) **and** the body
+must carry `expect` (or match `expect_regex`); a 2xx alone is `WEAK`-grade evidence, so an `http`
+block without `expect` comes back `WEAK` like a bare command does. A connection error or a
+`timeout_s` that passes is `UNREACHABLE`; a wrong status or a body without the fact is `MISSING`.
+
+```jsonc
+{"name": "health endpoint",
+ "http": {"url": "https://app.example.com/health", "expect_status": 200,
+          "expect": "\"ttl\": 900", "timeout_s": 10}}
+```
+
 `wrap` takes `--timeout-s N`: a job that hangs is killed and announced (`verified_ops/wrap.py`),
 because "still running" is the quietest failure a scheduler can show you.
 

@@ -71,6 +71,7 @@ _BAD = (MISSING, UNREACHABLE, WEAK)
 _SQL_GRACE = 1.0  # seconds a "sql" reader process gets to start, on top of timeout_s
 
 _DETAIL_LIMIT = 200  # bytes of a read-back value shown in a message
+_BODY_CAP = 1024 * 1024  # never read more than this from an http target
 
 
 def _detail(value, limit=_DETAIL_LIMIT):
@@ -236,6 +237,70 @@ def _check_sql(spec, out, timeout, root=None):
     return out
 
 
+def _check_http(spec, out, timeout):
+    """Read one URL and judge the body, not the fact that it answered.
+
+    A 2xx is the server saying "I am here", which is exactly the self-report this
+    kit exists to distrust. `expect` (or `expect_regex`) must appear in the body,
+    and the status must be the declared one. A wrong status or a body without the
+    fact is MISSING; a connection that fails or times out is UNREACHABLE.
+    """
+    import urllib.error
+    import urllib.request
+
+    if not isinstance(spec, dict):
+        out["state"] = WEAK
+        out["detail"] = "http must be an object with url and expect"
+        return out
+    url = spec.get("url")
+    if not url:
+        out["state"] = WEAK
+        out["detail"] = "http has no url"
+        return out
+    expect = spec.get("expect") or spec.get("expect_regex")
+    if not expect:
+        out["state"] = WEAK
+        out["detail"] = "no 'expect' declared -- a 2xx alone proves nothing"
+        return out
+    want_status = int(spec.get("expect_status", 200))
+    limit = float(spec.get("timeout_s", timeout))
+    request = urllib.request.Request(str(url), headers={"User-Agent": "verified-ops-rollout"})
+    try:
+        with urllib.request.urlopen(request, timeout=limit) as resp:
+            status = int(resp.getcode() or 0)
+            body = resp.read(_BODY_CAP).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        # An error response still carries a status. Judge it below, so a 500 is
+        # reported as a wrong status rather than as an unreachable host.
+        status = int(exc.code or 0)
+        try:
+            body = exc.read(_BODY_CAP).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        out["state"] = UNREACHABLE
+        out["detail"] = "http did not answer: %s" % _detail(exc)
+        return out
+    if status != want_status:
+        out["state"] = MISSING
+        out["detail"] = "read status %d, expected %d" % (status, want_status)
+        return out
+    rx = spec.get("expect_regex")
+    if rx:
+        if not re.search(rx, body):
+            out["state"] = MISSING
+            out["detail"] = "pattern %r did not match the response body" % rx
+            return out
+        out["detail"] = "read status %d, matched %r" % (status, rx)
+        return out
+    if expect not in body:
+        out["state"] = MISSING
+        out["detail"] = "status %d, but %r is not in the response body" % (status, expect)
+        return out
+    out["detail"] = "read status %d and %r" % (status, expect)
+    return out
+
+
 def check_target(target, timeout=30, root=None):
     """Run one target's verify command (or sql read-back) and judge it.
 
@@ -252,6 +317,9 @@ def check_target(target, timeout=30, root=None):
 
     if target.get("sql") is not None and not target.get("verify"):
         return _check_sql(target["sql"], out, float(target.get("timeout_s", timeout)), root)
+
+    if target.get("http") is not None and not target.get("verify"):
+        return _check_http(target["http"], out, float(target.get("timeout_s", timeout)))
 
     expect = target.get("expect") or target.get("expect_regex")
     if not expect:
