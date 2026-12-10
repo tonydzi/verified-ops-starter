@@ -924,6 +924,191 @@ def test_report():
            rc_roll == 1 and "t &amp; t" in open(roll_page, encoding="utf-8").read(),
            "rc=%d" % rc_roll)
 
+def test_drift():
+    """MUTANT 13: drop the window or the streak, and last week's lag reads clean."""
+    from verified_ops import drift
+
+    now = 1_700_000_000
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = os.path.join(tmp, "history.jsonl")
+
+        def at(ts, states):
+            drift.record(hist, [{"name": k, "state": v, "detail": ""}
+                                for k, v in states.items()], now=ts)
+
+        for i in range(3):
+            at(now - (3 - i) * 3600, {"lagging": "MISSING", "fine": "APPLIED"})
+        found = drift.analyse(hist, 24, 3, now=now)
+        ck("drift: three bad runs in a row are drifting",
+           [d["name"] for d in found["drifting"]] == ["lagging"], repr(found["drifting"]))
+        ck("drift: the streak and the last state are reported",
+           found["drifting"][0]["streak"] == 3 and found["drifting"][0]["state"] == "MISSING")
+
+        # MUTANT: an analysis that ignores the window still sees three bad runs here.
+        narrow = drift.analyse(hist, 1, 3, now=now)
+        ck("drift: runs outside the window are not counted", narrow["drifting"] == [],
+           repr(narrow["drifting"]))
+
+        # One good run ends the streak: a target that failed once and recovered is clean.
+        at(now, {"lagging": "APPLIED", "fine": "APPLIED"})
+        ck("drift: a good run ends the streak",
+           drift.analyse(hist, 24, 3, now=now)["drifting"] == [])
+
+        # Damage in the middle is a crash, not a clean run.
+        broken = os.path.join(tmp, "broken.jsonl")
+        write(broken, '{"ts": 1, "results": []}\nnot json\n{"ts": 2, "results": []}\n')
+        try:
+            drift.load(broken)
+            raised = False
+        except drift.CorruptHistory:
+            raised = True
+        ck("drift: a corrupt history raises instead of reading as no drift", raised)
+
+        # A state that is not one this kit declares is damage. Reading `null` or
+        # an unknown word as "not bad" would let a corrupt record end a streak.
+        for label, raw in (("null", "null"), ("non-declared", '"SOMETIMES"')):
+            damaged = os.path.join(tmp, "state-%s.jsonl" % label)
+            write(damaged, '{"ts": 1, "results": [{"name": "a", "state": %s}]}\n' % raw)
+            try:
+                drift.load(damaged)
+                rejected = False
+            except drift.CorruptHistory:
+                rejected = True
+            ck("drift: a %s state is damage, not a result" % label, rejected)
+
+        torn = os.path.join(tmp, "torn.jsonl")
+        write(torn, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\n{"ts": 2, "res')
+        ck("drift: a torn last line is dropped, the runs before it survive",
+           len(drift.load(torn)) == 1)
+        # A retry cuts the fragment off before appending: the new measurement is
+        # kept, and the fragment never becomes damage on an interior line.
+        drift.record(torn, [{"name": "a", "state": "MISSING"}], now=now)
+        reloaded = drift.load(torn)
+        ck("drift: a retry after a torn write keeps the new run", len(reloaded) == 2,
+           repr(len(reloaded)))
+        retried = drift.analyse(torn, 24, 1, now=now)
+        ck("drift: the retried history is still readable",
+           retried["runs"] == 1 and retried["drifting"][0]["streak"] == 1, repr(retried))
+
+        # MUTANT: repair and append are not one operation without the lock, so a
+        # second writer can truncate a finished measurement. Here another process
+        # holds the lock; record() must wait for it before it cuts anything.
+        if sys.platform != "win32":
+            import fcntl
+            locked = os.path.join(tmp, "locked.jsonl")
+            write(locked, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\n')
+            held = os.path.join(tmp, "held.txt")
+            holder = [PY, "-c", (
+                "import fcntl, sys, time\n"
+                "fh = open(sys.argv[1], 'r+b')\n"
+                "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+                "open(sys.argv[2], 'w').write('held')\n"
+                "time.sleep(1.5)\n"), locked, held]
+            child = subprocess.Popen(holder)
+            deadline = time.time() + 5.0
+            while not os.path.exists(held) and time.time() < deadline:
+                time.sleep(0.01)
+            started = time.time()
+            drift.record(locked, [{"name": "b", "state": "MISSING"}], now=now)
+            waited = time.time() - started
+            child.wait()
+            ck("drift: repair and append wait for the history lock", waited >= 1.0,
+               "waited=%.2fs" % waited)
+            kept = drift.load(locked)
+            ck("drift: the overlapping runs keep both measurements", len(kept) == 2,
+               repr(len(kept)))
+
+        # Two targets with one name cannot share a row: fail closed, do not merge.
+        same = os.path.join(tmp, "same.jsonl")
+        try:
+            drift.record(same, [{"name": "x", "state": "MISSING"},
+                                {"name": "x", "state": "APPLIED"}], now=now)
+            refused = False
+        except ValueError:
+            refused = True
+        ck("drift: two targets with one name are refused", refused)
+
+        # The reported state is the newest bad one, not the oldest in the streak.
+        flappy = os.path.join(tmp, "flappy.jsonl")
+        for i, state in enumerate(("WEAK", "MISSING", "UNREACHABLE")):
+            drift.record(flappy, [{"name": "f", "state": state}], now=now - (2 - i) * 3600)
+        newest = drift.analyse(flappy, 24, 3, now=now)["drifting"][0]
+        ck("drift: the newest bad state is reported, not the oldest",
+           newest["state"] == "UNREACHABLE", repr(newest))
+
+        bad_target = {"name": "lagging", "verify": [PY, "-c", "print('x')"], "expect": "y"}
+        good_target = {"name": "fine", "verify": [PY, "-c", "print('y')"], "expect": "y"}
+        c = cfg(tmp, {"rollout": {"fix": "f", "targets": [bad_target, good_target]}})
+        runs = os.path.join(tmp, "cli-history.jsonl")
+        rcs = [cli(["drift", "--config", c, "--history", runs, "--min-runs", "3"])[0]
+               for _ in range(3)]
+        ck("drift: two bad runs are not a finding, the third is", rcs == [0, 0, 1],
+           "rcs=%r" % (rcs,))
+        rc_more, out_more = cli(["drift", "--config", c, "--history", runs, "--min-runs", "3"])
+        ck("drift: the delivered alert names the lagging target",
+           rc_more == 1 and "lagging" in out_more, "rc=%d" % rc_more)
+        rc_dry, out_dry = cli(["drift", "--config", c, "--history", runs, "--min-runs", "3",
+                               "--dry-run"])
+        ck("drift: --dry-run reports the finding as UNDELIVERED(3), never 1",
+           rc_dry == 3 and "lagging" in out_dry, "rc=%d" % rc_dry)
+
+        recovered = cfg(tmp, {"rollout": {"fix": "f", "targets": [
+            {"name": "lagging", "verify": [PY, "-c", "print('y')"], "expect": "y"},
+            good_target]}})
+        rc_ok, _ = cli(["drift", "--config", recovered, "--history", runs, "--min-runs", "3"])
+        ck("drift: one recovered run returns CLEAN(0)", rc_ok == 0, "rc=%d" % rc_ok)
+
+        # --json must be one document: two adjacent objects are not parseable.
+        clean_cfg = cfg(tmp, {"rollout": {"fix": "f", "targets": [good_target]}})
+        rc_json, out_json = cli(["drift", "--config", clean_cfg,
+                                 "--history", os.path.join(tmp, "j.jsonl"),
+                                 "--json", "--min-runs", "3"])
+        try:
+            document = json.loads(out_json)
+            parsed = True
+        except ValueError:
+            document = None
+            parsed = False
+        ck("drift: --json prints one parseable document",
+           rc_json == 0 and parsed and document["analysis"]["runs"] == 1,
+           "rc=%d parsed=%s" % (rc_json, parsed))
+
+        # The finding path used to append "alert delivered via console" to the
+        # document, which made stdout unparseable exactly when a dashboard cares.
+        finding_cfg = cfg(tmp, {"rollout": {"fix": "f", "targets": [bad_target]},
+                                "alert": {"command": [PY, "-c", "pass"]}})
+        rc_json_find, out_json_find = cli(["drift", "--config", finding_cfg,
+                                           "--history", os.path.join(tmp, "jf.jsonl"),
+                                           "--json", "--min-runs", "1"])
+        try:
+            found_doc = json.loads(out_json_find)
+            parsed_find = True
+        except ValueError:
+            found_doc = None
+            parsed_find = False
+        ck("drift: a finding with --json is still one parseable document",
+           rc_json_find == 1 and parsed_find
+           and found_doc["analysis"]["drifting"][0]["name"] == "lagging",
+           "rc=%d parsed=%s" % (rc_json_find, parsed_find))
+
+        rc_bad, _ = cli(["drift", "--config", c, "--history", broken, "--min-runs", "3"])
+        ck("drift: a corrupt history exits CRASHED(4), never 0", rc_bad == 4, "rc=%d" % rc_bad)
+
+        # Three bad runs, one record with `state: null`, another bad run: the
+        # null must not read as a good run that resets the streak to zero.
+        damaged_runs = os.path.join(tmp, "damaged-runs.jsonl")
+        line = '{"ts": %d, "results": [{"name": "lagging", "state": "MISSING"}]}\n'
+        write(damaged_runs, line % 1 + line % 2 + line % 3
+              + '{"ts": 4, "results": [{"name": "lagging", "state": null}]}\n'
+              + line % 5)
+        rc_state, _ = cli(["drift", "--config", c, "--history", damaged_runs, "--min-runs", "3"])
+        ck("drift: an invalid state in history exits CRASHED(4), never 0",
+           rc_state == 4, "rc=%d" % rc_state)
+
+        opted_out = cfg(tmp, {"rollout": {"fix": "f", "targets": [
+            {"name": "cloud", "not_for_me": "reads the value from the environment"}]}})
+        rc_none, _ = cli(["drift", "--config", opted_out, "--history", os.path.join(tmp, "h3.jsonl")])
+        ck("drift: a run with nothing measured exits CRASHED(4)", rc_none == 4, "rc=%d" % rc_none)
 
 def test_cli_crashes_loudly():
     """MUTANT 11: break the checker itself. A dead checker must not look like a finding."""
@@ -962,6 +1147,7 @@ def main():
     test_wrap()
     test_contract()
     test_report()
+    test_drift()
     test_cli_crashes_loudly()
     test_examples_config_is_valid()
     print("\n%d checks, %d failed" % (TOTAL[0], len(FAILS)))
