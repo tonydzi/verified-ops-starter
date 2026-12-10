@@ -35,6 +35,7 @@ import time
 
 from . import contract
 from .alert import Alerter
+from .report import try_write_report
 
 FRESH = "FRESH"
 STALE = "STALE"
@@ -144,8 +145,15 @@ def report(results):
         [r for r in results if r["state"] in _BAD]), "\n".join(lines))
 
 
-def run(config, root=".", dry_run=False, as_json=False, out=None):
-    """Check every artifact in `config`. Returns an exit code from the contract."""
+def run(config, root=".", dry_run=False, as_json=False, out=None, report_path=None):
+    """Check every artifact in `config`. Returns an exit code from the contract.
+
+    With `report_path`, the same results are written as one self-contained HTML
+    file before any alert is delivered -- first as UNDELIVERED, then promoted to
+    FOUND only after delivery returns success. A run killed while the alert is
+    still waiting therefore leaves a page that does not claim a delivery it never
+    finished.
+    """
     import sys
 
     out = out or sys.stdout
@@ -161,23 +169,37 @@ def run(config, root=".", dry_run=False, as_json=False, out=None):
             out.write("%-11s %s%s%s\n" % (
                 r["state"], r["name"], age, (" -- " + r["detail"]) if r["detail"] else ""))
 
+    title = "verified-ops freshness"
     if not measured:
         # Zero evidence is not good news. An empty/misspelled "artifacts" key, or a config
         # where every row is only_if_exists and nothing exists, would otherwise report the
         # cheerful 0 that this whole kit exists to stop.
+        if report_path:
+            try_write_report(report_path, title, results, contract.CRASHED)
         sys.stderr.write("verified-ops freshness: nothing was measured (%d artifact(s) declared, "
                          "%d skipped) -> exit %d\n" % (len(results), len(results), contract.CRASHED))
         return contract.CRASHED
     if not bad:
+        if report_path:
+            try_write_report(report_path, title, results, contract.CLEAN)
         return contract.CLEAN
     text = report(results)
     if dry_run:
         # UNDELIVERED, not FOUND: 1 means "announced", and --dry-run announces nothing.
+        if report_path:
+            try_write_report(report_path, title, results, contract.UNDELIVERED)
         out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
         return contract.UNDELIVERED
+    if report_path:
+        # Provisional: only a completed delivery may be reported as FOUND. An
+        # interrupted run (SIGINT, power loss) leaves this truthful page behind.
+        try_write_report(report_path, title, results, contract.UNDELIVERED)
     out.flush()  # keep stdout and the stderr alert in the order a human reads them
     ok, how = Alerter(config.get("alert")).deliver(text)
     if not ok:
         return contract.UNDELIVERED
+    if report_path:
+        # Promote only now: reaching this line means the alert was delivered.
+        try_write_report(report_path, title, results, contract.FOUND)
     out.write("alert delivered via %s\n" % how)
     return contract.FOUND

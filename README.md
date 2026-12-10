@@ -98,7 +98,13 @@ Heartbeat monitoring (https://healthchecks.io, cronitor, dead-man switches) answ
 *did it fire?* — a genuinely different question, and worth having.
 This kit answers *did the work land?* and is designed to sit next to them, not replace them.
 
-## Quickstart (5 minutes, nothing to install)
+## Quickstart
+
+(5 minutes, nothing to install)
+
+Add `--report out/run.html` to `freshness` or `rollout` to also write one self-contained HTML
+file with a row per check; it uses inline CSS only, makes no network requests and does not change
+the exit code.
 
 ```bash
 git clone https://github.com/tonydzi/verified-ops-starter
@@ -238,6 +244,18 @@ first row** is compared, as exact text, with `expect`. A different value, no row
 without `expect`, or whose query does not start with `SELECT` or `WITH`, is `WEAK` (`mode=ro`
 alone would still let `VACUUM INTO` write a copy of the database). `sqlite3` is imported only when such a target exists
 (`verified_ops/rollout.py`). A relative `db` resolves against the config file's directory, so cron and a shell give the same answer; a reader that cannot be started at all (for example out of file descriptors) is the checker failing and exits `4`.
+
+A target with an `http` block (and no `verify`) is proven by reading a URL with `urllib`
+instead of running a command. The status must be `expect_status` (default 200) **and** the body
+must carry `expect` (or match `expect_regex`); a 2xx alone is `WEAK`-grade evidence, so an `http`
+block without `expect` comes back `WEAK` like a bare command does. A connection error or a
+`timeout_s` that passes is `UNREACHABLE`; a wrong status or a body without the fact is `MISSING`.
+
+```jsonc
+{"name": "health endpoint",
+ "http": {"url": "<url of the health endpoint>", "expect_status": 200,
+          "expect": "\"ttl\": 900", "timeout_s": 10}}
+```
 
 `drift` runs the same `rollout` targets, appends one JSON line per run to a JSONL history
 (`--history runs.jsonl`) and reports a target whose most recent runs inside `--window-h`

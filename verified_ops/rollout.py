@@ -52,12 +52,15 @@ sqlite3 is imported only when such a target exists.
 
 import json
 import os
+import http.client
 import re
 import subprocess
 import sys
+import time
 
 from . import contract
 from .alert import Alerter
+from .report import try_write_report
 
 APPLIED = "APPLIED"
 MISSING = "MISSING"
@@ -71,6 +74,7 @@ _BAD = (MISSING, UNREACHABLE, WEAK)
 _SQL_GRACE = 1.0  # seconds a "sql" reader process gets to start, on top of timeout_s
 
 _DETAIL_LIMIT = 200  # bytes of a read-back value shown in a message
+_BODY_CAP = 1024 * 1024  # never read more than this from an http target
 
 
 def _detail(value, limit=_DETAIL_LIMIT):
@@ -236,6 +240,112 @@ def _check_sql(spec, out, timeout, root=None):
     return out
 
 
+def _read_http_body(resp, deadline, limit):
+    """Read at most `_BODY_CAP` bytes, and stop at the wall-clock deadline.
+
+    The socket timeout passed to `urlopen` covers one read, not the whole
+    response: a server that trickles bytes faster than that would hold the run
+    open indefinitely. Returns (text, truncated); `truncated` means the read
+    stopped at the cap, not at the end of the body.
+    """
+    chunks = []
+    total = 0
+    # read1() returns after one underlying read, so the deadline is checked
+    # between bytes rather than between buffer-sized blocks.
+    read = getattr(resp, "read1", None) or resp.read
+    while total < _BODY_CAP:
+        if time.monotonic() > deadline:
+            raise TimeoutError("no complete answer within %gs" % limit)
+        chunk = read(min(65536, _BODY_CAP - total))
+        if not chunk:
+            remaining = getattr(resp, "length", None)
+            if remaining:
+                # The peer closed before Content-Length was satisfied.
+                raise http.client.IncompleteRead(b"".join(chunks), remaining)
+            return b"".join(chunks).decode("utf-8", "replace"), False
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks).decode("utf-8", "replace"), True
+
+
+def _check_http(spec, out, timeout):
+    """Read one URL and judge the body, not the fact that it answered.
+
+    A 2xx is the server saying "I am here", which is exactly the self-report this
+    kit exists to distrust. `expect` (or `expect_regex`) must appear in the body,
+    and the status must be the declared one. A wrong status or a body without the
+    fact is MISSING; a connection that fails or times out is UNREACHABLE.
+    """
+    import urllib.error
+    import urllib.request
+
+    if not isinstance(spec, dict):
+        out["state"] = WEAK
+        out["detail"] = "http must be an object with url and expect"
+        return out
+    url = spec.get("url")
+    if not url:
+        out["state"] = WEAK
+        out["detail"] = "http has no url"
+        return out
+    expect = spec.get("expect") or spec.get("expect_regex")
+    if not expect:
+        out["state"] = WEAK
+        out["detail"] = "no 'expect' declared -- a 2xx alone proves nothing"
+        return out
+    want_status = int(spec.get("expect_status", 200))
+    limit = float(spec.get("timeout_s", timeout))
+    deadline = time.monotonic() + limit
+    request = urllib.request.Request(str(url), headers={"User-Agent": "verified-ops-rollout"})
+    truncated = False
+    try:
+        with urllib.request.urlopen(request, timeout=limit) as resp:
+            status = int(resp.getcode() or 0)
+            body, truncated = _read_http_body(resp, deadline, limit)
+    except urllib.error.HTTPError as exc:
+        # An error response still carries a status. Judge it below, so a 500 is
+        # reported as a wrong status rather than as an unreachable host.
+        status = int(exc.code or 0)
+        try:
+            body, truncated = _read_http_body(exc, deadline, limit)
+        except Exception:
+            body, truncated = "", False
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError,
+            OSError, ValueError) as exc:
+        # IncompleteRead is an HTTPException, and a body cut short by a proxy is
+        # a target finding (UNREACHABLE), not a crash that stops the other targets.
+        out["state"] = UNREACHABLE
+        out["detail"] = "http did not answer: %s" % _detail(exc)
+        return out
+    if status != want_status:
+        out["state"] = MISSING
+        out["detail"] = "read status %d, expected %d" % (status, want_status)
+        return out
+    rx = spec.get("expect_regex")
+    if rx:
+        if not re.search(rx, body):
+            out["state"] = MISSING
+            out["detail"] = "pattern %r did not match the response body" % rx
+            return out
+        if truncated:
+            # A regex can match the artificial end of a cut body: "\\bttl=900\\b"
+            # matches a prefix of "ttl=9000" when the cap lands there. That is
+            # not proof, so a truncated body cannot carry a regex finding.
+            out["state"] = MISSING
+            out["detail"] = ("pattern %r matched, but the body was cut at %d bytes: "
+                             "a match at the cut is not proof" % (rx, _BODY_CAP))
+            return out
+        out["detail"] = "read status %d, matched %r" % (status, rx)
+        return out
+    if expect not in body:
+        out["state"] = MISSING
+        out["detail"] = "status %d, but %r is not in the response body%s" % (
+            status, expect, " (read stopped at %d bytes)" % _BODY_CAP if truncated else "")
+        return out
+    out["detail"] = "read status %d and %r" % (status, expect)
+    return out
+
+
 def check_target(target, timeout=30, root=None):
     """Run one target's verify command (or sql read-back) and judge it.
 
@@ -252,6 +362,9 @@ def check_target(target, timeout=30, root=None):
 
     if target.get("sql") is not None and not target.get("verify"):
         return _check_sql(target["sql"], out, float(target.get("timeout_s", timeout)), root)
+
+    if target.get("http") is not None and not target.get("verify"):
+        return _check_http(target["http"], out, float(target.get("timeout_s", timeout)))
 
     expect = target.get("expect") or target.get("expect_regex")
     if not expect:
@@ -320,7 +433,15 @@ def report(fix, results):
         fix, len(lines), "\n".join(lines))
 
 
-def run(config, dry_run=False, as_json=False, out=None, root=None):
+def run(config, dry_run=False, as_json=False, out=None, root=None, report_path=None):
+    """Check every target in `config`. Returns an exit code from the contract.
+
+    With `report_path`, the same results are written as one self-contained HTML
+    file before any alert is delivered -- first as UNDELIVERED, then promoted to
+    FOUND only after delivery returns success. A run killed while the alert is
+    still waiting therefore leaves a page that does not claim a delivery it never
+    finished.
+    """
     import json
     import sys
 
@@ -340,19 +461,32 @@ def run(config, dry_run=False, as_json=False, out=None, root=None):
             out.write("%-12s %s -- %s\n" % (r["state"], r["name"], r["detail"]))
 
     if not measured:
+        if report_path:
+            try_write_report(report_path, fix, results, contract.CRASHED)
         out.write("nothing was proven: %d target(s) declared, all opted out or none listed\n"
                   % len(results))
         out.flush()
         return contract.CRASHED
     if not bad:
+        if report_path:
+            try_write_report(report_path, fix, results, contract.CLEAN)
         return contract.CLEAN
     text = report(fix, results)
     if dry_run:
+        if report_path:
+            try_write_report(report_path, fix, results, contract.UNDELIVERED)
         out.write("\n--dry-run: alert NOT delivered. It would have said:\n" + text + "\n")
         return contract.UNDELIVERED
+    if report_path:
+        # Provisional: only a completed delivery may be reported as FOUND. An
+        # interrupted run (SIGINT, power loss) leaves this truthful page behind.
+        try_write_report(report_path, fix, results, contract.UNDELIVERED)
     out.flush()
     ok, how = Alerter(config.get("alert")).deliver(text)
     if not ok:
         return contract.UNDELIVERED
+    if report_path:
+        # Promote only now: reaching this line means the alert was delivered.
+        try_write_report(report_path, fix, results, contract.FOUND)
     out.write("alert delivered via %s\n" % how)
     return contract.FOUND

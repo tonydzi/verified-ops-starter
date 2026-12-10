@@ -15,6 +15,7 @@ scheduler will see, not what the library returns in-process.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -633,6 +634,136 @@ def test_wrap():
 
 
 # ---------------------------------------------------------------- contract ---
+def test_rollout_http():
+    """MUTANT 14: a status check that always passes makes a 500 look healthy."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from verified_ops.rollout import _BODY_CAP
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok":
+                body, code = b'{"ttl": 900}\n', 200
+            elif self.path == "/wrong":
+                body, code = b'{"ttl": 100}\n', 200
+            elif self.path == "/error":
+                body, code = b'{"ttl": 900}\n', 500
+            elif self.path == "/slow":
+                time.sleep(5)
+                body, code = b'{"ttl": 900}\n', 200
+            elif self.path == "/trickle":
+                self.send_response(200)
+                self.send_header("Content-Length", "2000")
+                self.end_headers()
+                for _ in range(20):
+                    self.wfile.write(b"x" * 16)
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                return
+            elif self.path == "/partial":
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"short")
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            elif self.path == "/big":
+                body, code = b"x" * (_BODY_CAP - 8) + b" ttl=9000", 200
+            else:
+                body, code = b"", 404
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+
+    # A port nothing listens on, for the connection-error case.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            def http_cfg(block):
+                return cfg(tmp, {"rollout": {"fix": "f", "targets": [
+                    {"name": "health", "http": block}]}})
+
+            rc_ok, out_ok = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/ok", "expect": '"ttl": 900'})])
+            ck("rollout http: 200 with the fact is APPLIED and CLEAN(0)",
+               rc_ok == 0 and "APPLIED" in out_ok, "rc=%d" % rc_ok)
+
+            rc_body, out_body = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/wrong", "expect": '"ttl": 900'})])
+            ck("rollout http: 200 without the fact is MISSING(1)",
+               rc_body == 1 and "MISSING" in out_body, "rc=%d" % rc_body)
+
+            rc_500, out_500 = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/error", "expect": '"ttl": 900'})])
+            ck("rollout http: a 500 is MISSING(1), not a pass",
+               rc_500 == 1 and "MISSING" in out_500, "rc=%d" % rc_500)
+
+            rc_dead, out_dead = cli(["rollout", "--config", http_cfg(
+                {"url": "http://127.0.0.1:%d/health" % dead_port, "expect": "x"})])
+            ck("rollout http: a closed port is UNREACHABLE(1)",
+               rc_dead == 1 and "UNREACHABLE" in out_dead, "rc=%d" % rc_dead)
+
+            rc_weak, out_weak = cli(["rollout", "--config", http_cfg({"url": base + "/ok"})])
+            ck("rollout http: no expect is WEAK(1)",
+               rc_weak == 1 and "WEAK" in out_weak, "rc=%d" % rc_weak)
+
+            rc_rx, out_rx = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/ok", "expect_regex": r'"ttl":\s*9\d\d'})])
+            ck("rollout http: expect_regex reads the body",
+               rc_rx == 0 and "APPLIED" in out_rx, "rc=%d" % rc_rx)
+
+            started = time.monotonic()
+            rc_slow, out_slow = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/slow", "expect": '"ttl": 900', "timeout_s": 1})])
+            took = time.monotonic() - started
+            ck("rollout http: a hung server is UNREACHABLE and the timeout ends the wait",
+               rc_slow == 1 and "UNREACHABLE" in out_slow and took < 10,
+               "rc=%d took=%.1fs" % (rc_slow, took))
+
+            # The socket timeout covers one read, so a trickling server needs a
+            # wall-clock deadline or the run never ends.
+            started = time.monotonic()
+            rc_trickle, out_trickle = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/trickle", "expect": "x", "timeout_s": 0.25})])
+            took = time.monotonic() - started
+            ck("rollout http: a trickling server is UNREACHABLE inside timeout_s",
+               rc_trickle == 1 and "UNREACHABLE" in out_trickle and took < 3,
+               "rc=%d took=%.1fs" % (rc_trickle, took))
+
+            # A proxy that cuts a body short must be a finding, not a crash.
+            rc_part, out_part = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/partial", "expect": "short"})])
+            ck("rollout http: an incomplete body is UNREACHABLE(1), not a crash",
+               rc_part == 1 and "UNREACHABLE" in out_part, "rc=%d" % rc_part)
+
+            # A regex must not match the artificial end of a capped body.
+            rc_big, out_big = cli(["rollout", "--config", http_cfg(
+                {"url": base + "/big", "expect_regex": r"\bttl=900\b"})])
+            ck("rollout http: a truncated body cannot prove a regex match",
+               rc_big == 1 and "MISSING" in out_big and "cut at" in out_big,
+               "rc=%d" % rc_big)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_contract():
     prog = (
         "import sys; sys.path.insert(0, %r); from verified_ops import contract, guard\n" % HERE
@@ -651,6 +782,147 @@ def test_contract():
                            stderr=subprocess.PIPE)
         ck("contract: " + label, p.returncode == want, "rc=%d want=%d" % (p.returncode, want))
 
+
+def test_report():
+    """MUTANT 12: drop the escaping, or a value from the config becomes markup."""
+    from verified_ops import contract
+    from verified_ops import report as report_module
+
+    results = [
+        {"name": "<b>x</b>", "state": "STALE", "detail": "40.0h old & limit 26h", "cure": "run <job>"},
+        {"name": "ok", "state": "FRESH", "detail": "", "cure": None},
+    ]
+    page = report_module.render_html("t & t", results, contract.FOUND)
+    ck("report: values are escaped", "&lt;b&gt;x&lt;/b&gt;" in page and "<b>x</b>" not in page)
+    ck("report: contract name in the header", "FOUND" in page)
+    ck("report: one row per result", page.count("<tr") == 3)
+    ck("report: no JavaScript or external request",
+       "<script" not in page.lower() and "http://" not in page and "https://" not in page)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "report.html")
+        report_module.write_report(target, "title", results, contract.CRASHED)
+        with open(target, encoding="utf-8") as fh:
+            body = fh.read()
+        ck("report: written atomically and readable", "<!doctype html>" in body and "CRASHED" in body)
+        ck("report: no temp file left behind", os.listdir(tmp) == ["report.html"])
+        # The documented destination is inspected structurally: an absolute path
+        # in an example would make the report land somewhere this repo forbids.
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            readme = fh.read()
+        documented = [tok.strip("`'\"") for tok in re.findall(r"--report\s+([^\s`]+)", readme)]
+        ck("docs: every --report example uses a relative path",
+           bool(documented) and not any(os.path.isabs(path) for path in documented),
+           repr(documented))
+
+        # MUTANT: a filename with a byte that is not UTF-8 decodes to a surrogate
+        # escape. A strict write raises UnicodeEncodeError, which is not an
+        # OSError, so --report would turn a normal run into exit 4.
+        weird = os.path.join(tmp, "weird.html")
+        try:
+            report_module.write_report(weird, "t", [{"name": "f", "state": "STALE",
+                                                     "detail": "name \udcff"}],
+                                       contract.UNDELIVERED)
+            with open(weird, encoding="utf-8") as fh:
+                weird_body = fh.read()
+            ck("report: a surrogate-escaped value cannot break the write",
+               "udcff" in weird_body)
+        except UnicodeEncodeError as exc:
+            ck("report: a surrogate-escaped value cannot break the write", False, str(exc))
+
+        art = write(os.path.join(tmp, "export.json"), "payload\n")
+        c = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 26}]})
+        rc_plain, _ = cli(["freshness", "--config", c])
+        rc_report, out = cli(["freshness", "--config", c, "--report", os.path.join(tmp, "r.html")])
+        ck("report: exit code is unchanged by --report", rc_plain == rc_report, "rc=%d/%d" % (rc_plain, rc_report))
+        ck("report: clean run writes CLEAN", os.path.isfile(os.path.join(tmp, "r.html"))
+           and "CLEAN" in open(os.path.join(tmp, "r.html"), encoding="utf-8").read())
+
+        os.utime(art, (time.time() - 40 * 3600,) * 2)
+        rc_dry, _ = cli(["freshness", "--config", c, "--dry-run", "--report", os.path.join(tmp, "stale.html")])
+        ck("report: a stale run still exits UNDELIVERED(3)", rc_dry == contract.UNDELIVERED, "rc=%d" % rc_dry)
+        ck("report: stale page names the contract outcome",
+           "UNDELIVERED" in open(os.path.join(tmp, "stale.html"), encoding="utf-8").read())
+
+        sentinel = os.path.join(tmp, "sent.txt")
+        good = [PY, "-c", "import sys;open(%r,'w').write('sent')" % sentinel]
+        find_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                             "alert": {"command": good}})
+        found_page = os.path.join(tmp, "found.html")
+        rc_found, _ = cli(["freshness", "--config", find_cfg, "--report", found_page])
+        ck("report: delivered finding writes FOUND and keeps rc 1",
+           rc_found == 1 and os.path.exists(sentinel)
+           and "FOUND" in open(found_page, encoding="utf-8").read(), "rc=%d" % rc_found)
+
+        bad = [PY, "-c", "import sys;sys.exit(7)"]
+        fail_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                             "alert": {"command": bad}})
+        fail_page = os.path.join(tmp, "failed.html")
+        rc_fail, _ = cli(["freshness", "--config", fail_cfg, "--report", fail_page])
+        ck("report: failed delivery rewrites UNDELIVERED and keeps rc 3",
+           rc_fail == 3 and "UNDELIVERED" in open(fail_page, encoding="utf-8").read(),
+           "rc=%d" % rc_fail)
+
+        # Ordering: while the alert command runs, the page must not yet say FOUND.
+        # A run killed at this point leaves UNDELIVERED, which is the truth.
+        order_page = os.path.join(tmp, "order.html")
+        probe = os.path.join(tmp, "probe.txt")
+        probe_cmd = [PY, "-c",
+                     "b=open(%r,encoding='utf-8').read();"
+                     "open(%r,'w').write('FOUND' if 'FOUND' in b else 'UNDELIVERED')"
+                     % (order_page, probe)]
+        order_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                              "alert": {"command": probe_cmd}})
+        rc_order, _ = cli(["freshness", "--config", order_cfg, "--report", order_page])
+        seen = open(probe, encoding="utf-8").read()
+        ck("report: while the alert runs, the page says UNDELIVERED, not FOUND",
+           rc_order == 1 and seen == "UNDELIVERED", "rc=%d seen=%r" % (rc_order, seen))
+        final = open(order_page, encoding="utf-8").read()
+        ck("report: promoted to FOUND only after delivery succeeded",
+           "FOUND" in final and "UNDELIVERED" not in final)
+
+        order_roll = os.path.join(tmp, "order-roll.html")
+        probe2 = os.path.join(tmp, "probe2.txt")
+        probe_cmd2 = [PY, "-c",
+                      "b=open(%r,encoding='utf-8').read();"
+                      "open(%r,'w').write('FOUND' if 'FOUND' in b else 'UNDELIVERED')"
+                      % (order_roll, probe2)]
+        order_roll_cfg = cfg(tmp, {"rollout": {"fix": "f", "targets": [
+            {"name": "t", "verify": [PY, "-c", "print('x')"], "expect": "y"}]},
+            "alert": {"command": probe_cmd2}})
+        rc_order2, _ = cli(["rollout", "--config", order_roll_cfg, "--report", order_roll])
+        seen2 = open(probe2, encoding="utf-8").read()
+        ck("report: rollout also publishes FOUND only after delivery",
+           rc_order2 == 1 and seen2 == "UNDELIVERED"
+           and "FOUND" in open(order_roll, encoding="utf-8").read(),
+           "rc=%d seen=%r" % (rc_order2, seen2))
+
+        find_cfg = cfg(tmp, {"artifacts": [{"name": "export", "path": "export.json", "max_age_h": 1}],
+                             "alert": {"command": good}})
+        blocker = os.path.join(tmp, "blocker")
+        write(blocker, "not a directory\n")
+        blocked = os.path.join(blocker, "r.html")
+        rc_blocked, out = cli(["freshness", "--config", find_cfg, "--report", blocked])
+        ck("report: an unwritable path cannot change the verdict",
+           rc_blocked == 1 and "could not write report" in out, "rc=%d" % rc_blocked)
+
+        fresh_cfg = cfg(tmp, {"artifacts": [{"name": "fresh", "path": "fresh.json", "max_age_h": 26}]})
+        write(os.path.join(tmp, "fresh.json"), "ok\n")
+        rc_blocked_clean, out = cli(["freshness", "--config", fresh_cfg, "--report", blocked])
+        ck("report: unwritable path on a clean run still exits 0",
+           rc_blocked_clean == 0 and "could not write report" in out, "rc=%d" % rc_blocked_clean)
+
+        if os.name == "posix":
+            ck("report: file is readable by group and other",
+               (os.stat(found_page).st_mode & 0o777) == 0o644)
+
+        roll_cfg = cfg(tmp, {"rollout": {"fix": "t & t", "targets": [
+            {"name": "t", "verify": [PY, "-c", "print('x')"], "expect": "y"}]}})
+        roll_page = os.path.join(tmp, "roll.html")
+        rc_roll, _ = cli(["rollout", "--config", roll_cfg, "--report", roll_page])
+        ck("report: rollout writes the fix as the title",
+           rc_roll == 1 and "t &amp; t" in open(roll_page, encoding="utf-8").read(),
+           "rc=%d" % rc_roll)
 
 def test_drift():
     """MUTANT 13: drop the window or the streak, and last week's lag reads clean."""
@@ -869,10 +1141,12 @@ def main():
     test_alert_rail()
     test_rollout()
     test_rollout_sql()
+    test_rollout_http()
     test_reader_parent_failure_is_a_crash()
     test_verify_command_that_cannot_run_is_a_finding()
     test_wrap()
     test_contract()
+    test_report()
     test_drift()
     test_cli_crashes_loudly()
     test_examples_config_is_valid()
