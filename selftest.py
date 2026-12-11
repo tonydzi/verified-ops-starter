@@ -990,6 +990,18 @@ def test_drift():
         ck("drift: the retried history is still readable",
            retried["runs"] == 1 and retried["drifting"][0]["streak"] == 1, repr(retried))
 
+        # A complete last line (newline-terminated) that is not JSON is
+        # damage on the first run, not a torn write: forgiving it would
+        # report the history fine now and exit 4 only on the next run.
+        complete_bad = os.path.join(tmp, "complete-bad.jsonl")
+        write(complete_bad, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\nnot json\n')
+        try:
+            drift.load(complete_bad)
+            rejected = False
+        except drift.CorruptHistory:
+            rejected = True
+        ck("drift: a complete invalid last line is damage on the first run", rejected)
+
         # MUTANT: repair and append are not one operation without the lock, so a
         # second writer can truncate a finished measurement. Here another process
         # holds the lock; record() must wait for it before it cuts anything.
