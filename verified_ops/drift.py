@@ -153,7 +153,7 @@ def load(history_path):
         try:
             entry = json.loads(line)
         except ValueError:
-            if number == len(lines):
+            if number == len(lines) and not text.endswith("\n"):
                 break  # torn last write; the next run appends a whole one
             raise CorruptHistory("line %d is not JSON" % number)
         if (not isinstance(entry, dict)
