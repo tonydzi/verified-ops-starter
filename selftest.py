@@ -990,6 +990,17 @@ def test_drift():
         ck("drift: the retried history is still readable",
            retried["runs"] == 1 and retried["drifting"][0]["streak"] == 1, repr(retried))
 
+        # Complete (newline-terminated) invalid last line is damage, not a torn
+        # write: load() must raise CorruptHistory on the first run.
+        bad_last = os.path.join(tmp, "bad-last.jsonl")
+        write(bad_last, '{"ts": 1, "results": [{"name": "a", "state": "APPLIED"}]}\nnot json\n')
+        try:
+            drift.load(bad_last)
+            raised_last = False
+        except drift.CorruptHistory:
+            raised_last = True
+        ck("drift: a complete invalid last line raises CorruptHistory", raised_last)
+
         # MUTANT: repair and append are not one operation without the lock, so a
         # second writer can truncate a finished measurement. Here another process
         # holds the lock; record() must wait for it before it cuts anything.
@@ -1093,6 +1104,9 @@ def test_drift():
 
         rc_bad, _ = cli(["drift", "--config", c, "--history", broken, "--min-runs", "3"])
         ck("drift: a corrupt history exits CRASHED(4), never 0", rc_bad == 4, "rc=%d" % rc_bad)
+        rc_bad_last, _ = cli(["drift", "--config", c, "--history", bad_last, "--min-runs", "3"])
+        ck("drift: a complete invalid last line exits CRASHED(4) on the first run",
+           rc_bad_last == 4, "rc=%d" % rc_bad_last)
 
         # Three bad runs, one record with `state: null`, another bad run: the
         # null must not read as a good run that resets the streak to zero.
